@@ -1,0 +1,263 @@
+"""Single-event-loop Emby proxy. No playback URLs or credentials in logs."""
+
+import asyncio
+import hashlib
+import re
+import time
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+from aiohttp import (
+    ClientError,
+    ClientSession,
+    ClientTimeout,
+    DummyCookieJar,
+    WSMsgType,
+    web,
+)
+from multidict import CIMultiDict
+from yarl import URL
+
+VIDEO = re.compile(
+    r"/videos/(\d+)/(?:stream|original|master|main|index|live|hls1?|universal)(?:[./].*)?$"
+)
+DOWNLOAD = re.compile(r"/items/(\d+)/(?:download|file)$")
+EVENT = re.compile(r"/sessions/playing(?:/(progress|stopped))?$")
+HOP = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "proxy-connection",
+}
+
+
+def clean(headers):
+    drop = HOP | {
+        name.strip().lower() for name in headers.get("Connection", "").split(",")
+    }
+    return CIMultiDict((k, v) for k, v in headers.items() if k.lower() not in drop)
+
+
+def identity(req, query):
+    token = (
+        req.headers.get("X-Emby-Token")
+        or req.headers.get("X-MediaBrowser-Token")
+        or query.get("api_key")
+        or query.get("x-emby-token")
+        or query.get("access_token")
+    )
+    if not token:
+        auth = req.headers.get("X-Emby-Authorization") or req.headers.get(
+            "Authorization", ""
+        )
+        match = re.search(r'(?i)(?:\btoken\s*=\s*"?|^bearer\s+)([^",\s]+)', auth)
+        token = match[1] if match else None
+    return hashlib.sha256(token.encode()).digest() if token else None
+
+
+@dataclass
+class Lease:
+    owner: bytes
+    item: str
+    session: str
+    expires: float
+    paused: bool = False
+
+
+class Guard:
+    def __init__(self, upstream, api_key, timeout=120, pause=300):
+        self.base = upstream.rstrip("/")
+        parsed = urlsplit(self.base)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("MediaWarp 地址无效")
+        if not api_key or timeout < 10 or pause < 10:
+            raise ValueError("请填写 Emby API Key，超时至少 10 秒")
+        self.key = api_key
+        self.timeout, self.pause = timeout, pause
+        self.lease = None
+        self.blocked = 0
+        self.app = web.Application(client_max_size=32 * 1024**2)
+        self.app.cleanup_ctx.append(self.client)
+        self.app.router.add_route("*", "/{path:.*}", self.handle)
+
+    async def client(self, app):
+        async with ClientSession(
+            cookie_jar=DummyCookieJar(),
+            auto_decompress=False,
+            timeout=ClientTimeout(total=None, sock_connect=8, sock_read=120),
+            skip_auto_headers={"Accept-Encoding", "User-Agent", "Content-Type"},
+        ) as session:
+            self.http = session
+            yield
+
+    def active(self):
+        lease = self.lease
+        return lease if lease and lease.expires > time.monotonic() else None
+
+    def reserve(self, owner, item, session):
+        # No await between checking and replacing a lease on this event loop.
+        old = self.active()
+        if not owner:
+            raise web.HTTPUnauthorized(text="Missing Emby token")
+        if old and old.owner != owner:
+            self.blocked += 1
+            raise web.HTTPTooManyRequests(
+                text="STRM in use",
+                headers={"Cache-Control": "no-store", "Retry-After": "10"},
+            )
+        if old and old.item == item and not session:
+            session = old.session
+        self.lease = Lease(owner, item, session, time.monotonic() + self.timeout)
+        return self.lease, old
+
+    def report(self, owner, event, data):
+        lease = self.active()
+        if (
+            not lease
+            or lease.owner != owner
+            or lease.item != str(data.get("itemid", ""))
+        ):
+            return
+        session = str(data.get("playsessionid") or "")
+        if session and lease.session and lease.session != session:
+            return
+        if event == "stopped":
+            self.lease = None
+            return
+        paused = str(data.get("ispaused", "false")).lower() == "true"
+        if paused and lease.paused:
+            return
+        self.lease = Lease(
+            owner,
+            lease.item,
+            session or lease.session,
+            time.monotonic() + (self.pause if paused else self.timeout),
+            paused,
+        )
+
+    async def is_strm(self, source):
+        # Query server-side paths. A client-facing stream.mp4 can be a STRM.
+        async with self.http.get(
+            self.base + "/emby/Items",
+            params={"Ids": source, "Fields": "Path", "Limit": "1", "Recursive": "true"},
+            headers={
+                "X-Emby-Token": self.key,
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+            },
+            allow_redirects=False,
+            timeout=ClientTimeout(total=6),
+        ) as resp:
+            if resp.status != 200:
+                raise web.HTTPServiceUnavailable(text="Emby item lookup failed")
+            try:
+                item = (await resp.json(content_type=None))["Items"][0]
+                path = item["Path"]
+                if str(item["Id"]) != source or not isinstance(path, str) or not path:
+                    raise ValueError
+            except (KeyError, IndexError, TypeError, ValueError):
+                raise web.HTTPServiceUnavailable(
+                    text="Missing Emby media path"
+                ) from None
+            return path.lower().endswith(".strm")
+
+    async def handle(self, req):
+        try:
+            return await self.proxy(req)
+        except (TimeoutError, ClientError, OSError):
+            raise web.HTTPBadGateway(text="MediaWarp unreachable") from None
+
+    async def proxy(self, req):
+        path = re.sub(r"^/emby/", "/", req.path.lower()).rstrip("/")
+        query = {k.lower(): v for k, v in req.query.items()}
+        owner = identity(req, query)
+        if not req.raw_path.startswith("/"):
+            raise web.HTTPBadRequest()
+        url = URL(self.base + req.raw_path, encoded=True)
+        headers = clean(req.headers)
+        headers.popall("Host", None)
+        if req.headers.get("Upgrade", "").lower() == "websocket":
+            return await self.socket(req, url, headers)
+        match = VIDEO.fullmatch(path) or DOWNLOAD.fullmatch(path)
+        event = EVENT.fullmatch(path)
+        data = None
+        held = None
+        body = req.content if req.can_read_body else None
+        if match and req.method in ("GET", "POST"):
+            source = query.get("mediasourceid", "").lower().removeprefix("mediasource_")
+            if not source.isdecimal():
+                source = match[1]
+            if await self.is_strm(source):
+                held = self.reserve(owner, match[1], query.get("playsessionid", ""))
+        elif event and req.method in ("POST", "DELETE"):
+            body = await req.read()
+            data = dict(query)
+            if body:
+                try:
+                    payload = await req.json()
+                    if isinstance(payload, dict):
+                        data.update({k.lower(): v for k, v in payload.items()})
+                except (ValueError, TypeError, web.HTTPException):
+                    pass
+        try:
+            upstream = await self.http.request(
+                req.method, url, headers=headers, data=body, allow_redirects=False
+            )
+        except BaseException:
+            if held and self.lease is held[0]:
+                self.lease = held[1]
+            raise
+        async with upstream:
+            if held and upstream.status >= 400 and self.lease is held[0]:
+                self.lease = held[1]
+            if data and 200 <= upstream.status < 300:
+                self.report(owner, event[1], data)
+            reply = web.StreamResponse(
+                status=upstream.status, headers=clean(upstream.headers)
+            )
+            if held:
+                reply.headers["Cache-Control"] = "private, no-store"
+            await reply.prepare(req)
+            async for chunk in upstream.content.iter_chunked(128 * 1024):
+                await reply.write(chunk)
+            await reply.write_eof()
+            return reply
+
+    async def socket(self, req, url, headers):
+        for key in list(headers):
+            if key.lower().startswith("sec-websocket-"):
+                headers.popall(key, None)
+        async with self.http.ws_connect(url, headers=headers) as upstream:
+            client = web.WebSocketResponse()
+            await client.prepare(req)
+
+            async def relay(src, dst):
+                async for msg in src:
+                    if msg.type == WSMsgType.TEXT:
+                        await dst.send_str(msg.data)
+                    elif msg.type == WSMsgType.BINARY:
+                        await dst.send_bytes(msg.data)
+
+            tasks = [
+                asyncio.create_task(relay(a, b))
+                for a, b in ((upstream, client), (client, upstream))
+            ]
+            try:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await client.close()
+            return client

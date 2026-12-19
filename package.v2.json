@@ -1,0 +1,12 @@
+{
+  "STRMGuard": {
+    "name": "STRM 单人播放",
+    "description": "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。",
+    "labels": "媒体服务器",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png",
+    "author": "edhnt455",
+    "level": 1,
+    "history": {"v1.0.0": "支持 STRM 播放互斥、停止交接、暂停和断线超时。"}
+  }
+}
