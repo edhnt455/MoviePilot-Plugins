@@ -18,6 +18,8 @@ from aiohttp import (
 from multidict import CIMultiDict
 from yarl import URL
 
+from .shared import REDIRECT, UGOS, Heartbeat, fingerprint
+
 VIDEO = re.compile(
     r"/videos/(\d+)/(?:stream|original|master|main|index|live|hls1?|universal)(?:[./].*)?$"
 )
@@ -70,7 +72,7 @@ class Lease:
 
 
 class Guard:
-    def __init__(self, upstream, api_key, timeout=120, pause=300):
+    def __init__(self, upstream, api_key, timeout=120, pause=300, *, mp=None):
         self.base = upstream.rstrip("/")
         parsed = urlsplit(self.base)
         if (
@@ -83,6 +85,12 @@ class Guard:
             raise ValueError("MediaWarp 地址无效")
         if not api_key or timeout < 10 or pause < 10:
             raise ValueError("请填写 Emby API Key，超时至少 10 秒")
+        self.mp = mp
+        self.feed = Heartbeat() if mp else None
+        self.gateway = None
+        if mp:
+            self.gateway = web.Application(client_max_size=32 * 1024**2)
+            self.gateway.router.add_route("*", "/{path:.*}", self.handle_mp)
         self.key = api_key
         self.timeout, self.pause = timeout, pause
         self.lease = None
@@ -103,7 +111,20 @@ class Guard:
 
     def active(self):
         lease = self.lease
-        return lease if lease and lease.expires > time.monotonic() else None
+        if lease and lease.expires > time.monotonic():
+            return lease
+        if self.feed:
+            remaining = self.feed.remaining(self.timeout)
+            if remaining:
+                return Lease(UGOS, "", "", time.monotonic() + remaining)
+        return None
+
+    def reject(self):
+        self.blocked += 1
+        raise web.HTTPTooManyRequests(
+            text="STRM in use",
+            headers={"Cache-Control": "no-store", "Retry-After": "10"},
+        )
 
     def reserve(self, owner, item, session):
         # No await between checking and replacing a lease on this event loop.
@@ -111,11 +132,9 @@ class Guard:
         if not owner:
             raise web.HTTPUnauthorized(text="Missing Emby token")
         if old and old.owner != owner:
-            self.blocked += 1
-            raise web.HTTPTooManyRequests(
-                text="STRM in use",
-                headers={"Cache-Control": "no-store", "Retry-After": "10"},
-            )
+            self.reject()
+        if self.feed and not old:
+            self.feed.require()
         if old and old.item == item and not session:
             session = old.session
         self.lease = Lease(owner, item, session, time.monotonic() + self.timeout)
@@ -146,11 +165,16 @@ class Guard:
             paused,
         )
 
-    async def is_strm(self, source):
+    async def media(self, source):
         # Query server-side paths. A client-facing stream.mp4 can be a STRM.
         async with self.http.get(
             self.base + "/emby/Items",
-            params={"Ids": source, "Fields": "Path", "Limit": "1", "Recursive": "true"},
+            params={
+                "Ids": source,
+                "Fields": "Path,MediaSources" if self.feed else "Path",
+                "Limit": "1",
+                "Recursive": "true",
+            },
             headers={
                 "X-Emby-Token": self.key,
                 "Accept": "application/json",
@@ -170,7 +194,58 @@ class Guard:
                 raise web.HTTPServiceUnavailable(
                     text="Missing Emby media path"
                 ) from None
-            return path.lower().endswith(".strm")
+            if not path.lower().endswith(".strm"):
+                return False, ""
+            for media in item.get("MediaSources") or []:
+                if (
+                    str(media.get("Id", "")).lower().removeprefix("mediasource_")
+                    == source
+                ):
+                    return True, media.get("Path") or ""
+            return True, ""
+
+    async def handle_mp(self, req):
+        try:
+            return await self.proxy(req, mp=True)
+        except (TimeoutError, ClientError, OSError):
+            raise web.HTTPBadGateway(text="MoviePilot unreachable") from None
+
+    def admit_direct(self, req):
+        key = fingerprint(req.raw_path, req.headers.get("User-Agent", ""))
+        active = self.active()
+        peer = (
+            req.remote,
+            req.headers.get("X-Forwarded-For"),
+            req.headers.get("X-Real-IP"),
+        )
+        if active:
+            if (
+                active.owner != UGOS
+                and req.method == "HEAD"
+                and key
+                and self.feed.consume_head(key, active.owner)
+            ):
+                return None
+            # A single, short HEAD -> GET pair is allowed for native players.
+            pair = self.feed.pair
+            if (
+                active.owner == UGOS
+                and req.method == "GET"
+                and key
+                and pair
+                and pair[0] == key
+                and pair[1] > time.monotonic()
+                and pair[2] == peer
+            ):
+                self.feed.pair = None
+                return None
+            self.reject()
+        self.feed.require()
+        self.feed.pair = None
+        held = self.reserve(UGOS, "", "")
+        if req.method == "HEAD" and key:
+            self.feed.pair = (key, time.monotonic() + 8, peer)
+        return held
 
     async def handle(self, req):
         try:
@@ -178,13 +253,18 @@ class Guard:
         except (TimeoutError, ClientError, OSError):
             raise web.HTTPBadGateway(text="MediaWarp unreachable") from None
 
-    async def proxy(self, req):
+    async def proxy(self, req, mp=False):
         path = re.sub(r"^/emby/", "/", req.path.lower()).rstrip("/")
         query = {k.lower(): v for k, v in req.query.items()}
         owner = identity(req, query)
         if not req.raw_path.startswith("/"):
             raise web.HTTPBadRequest()
-        url = URL(self.base + req.raw_path, encoded=True)
+        url = URL((self.mp if mp else self.base) + req.raw_path, encoded=True)
+        direct = mp and REDIRECT in re.sub(r"/+", "/", path)
+        if direct and (
+            req.method not in ("GET", "HEAD", "POST") or req.headers.get("Upgrade")
+        ):
+            raise web.HTTPForbidden()
         headers = clean(req.headers)
         headers.popall("Host", None)
         if req.headers.get("Upgrade", "").lower() == "websocket":
@@ -194,12 +274,22 @@ class Guard:
         data = None
         held = None
         body = req.content if req.can_read_body else None
-        if match and req.method in ("GET", "POST"):
+        ticket = None
+        if mp:
+            if direct:
+                held = self.admit_direct(req)
+        elif match and req.method in ("GET", "POST"):
             source = query.get("mediasourceid", "").lower().removeprefix("mediasource_")
             if not source.isdecimal():
                 source = match[1]
-            if await self.is_strm(source):
+            strm, target = await self.media(source)
+            if strm:
                 held = self.reserve(owner, match[1], query.get("playsessionid", ""))
+                if self.feed:
+                    key = fingerprint(target, req.headers.get("User-Agent", ""))
+                    if key:
+                        ticket = object()
+                        self.feed.pending[ticket] = (key, owner, time.monotonic() + 10)
         elif event and req.method in ("POST", "DELETE"):
             body = await req.read()
             data = dict(query)
@@ -217,16 +307,27 @@ class Guard:
         except BaseException:
             if held and self.lease is held[0]:
                 self.lease = held[1]
+                if direct:
+                    self.feed.pair = None
             raise
+        finally:
+            if ticket:
+                self.feed.pending.pop(ticket, None)
         async with upstream:
-            if held and upstream.status >= 400 and self.lease is held[0]:
+            redirected = 300 <= upstream.status < 400 and upstream.headers.get(
+                "Location"
+            )
+            failed = upstream.status >= 400 or (direct and not redirected)
+            if held and failed and self.lease is held[0]:
                 self.lease = held[1]
+                if direct:
+                    self.feed.pair = None
             if data and 200 <= upstream.status < 300:
                 self.report(owner, event[1], data)
             reply = web.StreamResponse(
                 status=upstream.status, headers=clean(upstream.headers)
             )
-            if held:
+            if held or direct:
                 reply.headers["Cache-Control"] = "private, no-store"
             await reply.prepare(req)
             async for chunk in upstream.content.iter_chunked(128 * 1024):

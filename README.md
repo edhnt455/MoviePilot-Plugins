@@ -2,6 +2,8 @@
 
 两个独立的 Emby 账号共用一个 STRM 播放名额。先开始播放的登录会话可以拖动进度、切换集数和更换网络。另一个登录会话仍能播放本地 MKV、MP4 等文件。所有来源的 `.strm` 文件都受限制。
 
+**v1.1.0 可选跨平台模式** 让绿联原生影视中心和 Emby 共用名额，同公网 IP 也不豁免。升级默认保持关闭。启用前先阅读 [绿联 Host 网络接入与回滚](ugos/README.md)。此功能需要宿主机上的独立采集服务以及反代切换，尚未在真实 TV 上验证。
+
 ## 安装
 
 1. 保留已配置好的 MediaWarp。在 MoviePilot v2 的插件市场添加下列第三方仓库地址，刷新后搜索 **STRM 单人播放** 并安装。
@@ -43,4 +45,4 @@ python -m unittest discover -s tests -v
 python tests/mediawarp_smoke.py /path/to/MediaWarp
 ```
 
-最后一项需自备 [DDSRem MediaWarp 0.1.12](https://github.com/DDSRem-Dev/MediaWarp/releases/tag/v0.1.12)，在临时端口启动程序，使用模拟 Emby，关闭最终地址解析。单元测试替代了 MoviePilot 基类与日志模块，无法替代真实客户端验收。
+最后一项需自备 [DDSRem MediaWarp 0.1.12](https://github.com/DDSRem-Dev/MediaWarp/releases/tag/v0.1.12)，在临时端口启动程序，使用模拟 Emby，开启最终地址解析，模拟 MoviePilot 302 与最终视频地址。单元测试替代了 MoviePilot 基类与日志模块，无法替代真实客户端验收。

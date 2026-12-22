@@ -8,6 +8,7 @@ from app.log import logger
 from app.plugins import _PluginBase
 
 from .guard import Guard
+from .shared import UGOS
 
 DEFAULTS = {
     "enabled": False,
@@ -17,6 +18,9 @@ DEFAULTS = {
     "key": "",
     "timeout": "120",
     "pause": "300",
+    "shared": False,
+    "mp_port": "23000",
+    "gateway_port": "19091",
 }
 
 
@@ -24,7 +28,7 @@ class STRMGuard(_PluginBase):
     plugin_name = "STRM 单人播放"
     plugin_desc = "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "edhnt455"
     author_url = "https://github.com/edhnt455"
     plugin_config_prefix = "strmguard_"
@@ -45,8 +49,22 @@ class STRMGuard(_PluginBase):
             upstream = cfg["upstream"].strip()
             if not host or not 1 <= port <= 65535 or urlsplit(upstream).port == port:
                 raise ValueError
+            mp = None
+            if cfg["shared"]:
+                mp_port = int(cfg["mp_port"])
+                gateway_port = int(cfg["gateway_port"])
+                ports = {port, mp_port, gateway_port, urlsplit(upstream).port}
+                if len(ports) != 4 or not all(
+                    1 <= i <= 65535 for i in (mp_port, gateway_port)
+                ):
+                    raise ValueError
+                mp = f"http://127.0.0.1:{mp_port}"
             guard = Guard(
-                upstream, cfg["key"].strip(), int(cfg["timeout"]), int(cfg["pause"])
+                upstream,
+                cfg["key"].strip(),
+                int(cfg["timeout"]),
+                int(cfg["pause"]),
+                mp=mp,
             )
         except (ValueError, TypeError, AttributeError):
             self._error = (
@@ -62,13 +80,31 @@ class STRMGuard(_PluginBase):
             runner = web.AppRunner(
                 guard.app, access_log=None, shutdown_timeout=2, auto_decompress=False
             )
+            gateway = None
+            udp = None
             try:
                 await runner.setup()
+                if guard.feed:
+                    udp, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                        lambda: guard.feed, local_addr=("127.0.0.1", 19092)
+                    )
+                    gateway = web.AppRunner(
+                        guard.gateway,
+                        access_log=None,
+                        shutdown_timeout=2,
+                        auto_decompress=False,
+                    )
+                    await gateway.setup()
+                    await web.TCPSite(gateway, host, gateway_port).start()
                 await web.TCPSite(runner, host, port).start()
                 ready.set()
                 while not self._stop.is_set():
                     await asyncio.sleep(0.2)
             finally:
+                if udp:
+                    udp.close()
+                if gateway:
+                    await gateway.cleanup()
                 await runner.cleanup()
 
         def run():
@@ -125,15 +161,46 @@ class STRMGuard(_PluginBase):
             {
                 "component": "VAlert",
                 "props": {"type": "info", "variant": "tonal"},
-                "text": "两端均须通过本插件访问。不同登录会话共用一个 STRM 名额，本地视频不限。保存配置会清除占用。",
+                "text": "Emby 走本插件入口。本地视频不限。保存会清除当前会话，请在空闲时操作。",
             },
         ]
-        for key, label, hint in fields:
+        for key, label, hint in fields + [
+            (
+                "mp_port",
+                "MoviePilot 原 Web 端口",
+                "仅跨平台模式使用，填写宿主机上的 HTTP 端口",
+            ),
+            (
+                "gateway_port",
+                "MoviePilot 代理端口",
+                "仅跨平台模式使用，供原 MoviePilot 域名反代转发",
+            ),
+        ]:
+            if key == "mp_port":
+                children.extend(
+                    [
+                        {
+                            "component": "VSwitch",
+                            "props": {
+                                "model": "shared",
+                                "label": "绿联与 Emby 共用名额（需先安装采集服务）",
+                                "color": "primary",
+                                "class": "mt-5",
+                            },
+                        },
+                        {
+                            "component": "VAlert",
+                            "props": {"type": "warning", "variant": "tonal"},
+                            "text": "仅限 Host 网络。采集离线时拒绝新 STRM 请求。先确认详情页显示在线，再切换反代。停用前先恢复原反代。",
+                        },
+                    ]
+                )
             children.append(
                 {
                     "component": "VTextField",
                     "props": {
                         "model": key,
+                        "class": "mt-5 mb-3",
                         "label": label,
                         "hint": hint,
                         "persistent-hint": True,
@@ -151,13 +218,29 @@ class STRMGuard(_PluginBase):
             status = "STRM 名额空闲"
             if lease:
                 state = "已暂停" if lease.paused else "占用中"
-                status = f"STRM {state} · 条目 {lease.item} · 若无新上报，约 {max(0, int(lease.expires - time.monotonic()))} 秒后释放"
+                source = (
+                    "绿联或直链入口"
+                    if lease.owner == UGOS
+                    else f"Emby 条目 {lease.item}"
+                )
+                status = f"STRM {state} · {source} · 若无新上报，约 {max(0, int(lease.expires - time.monotonic()))} 秒后释放"
+            if guard.feed:
+                if guard.feed.healthy():
+                    status += " · 绿联采集在线"
+                else:
+                    status = "绿联采集离线，新 STRM 播放受限 · " + status
             status += f" · 本次运行已拦截 {guard.blocked} 次请求"
         return [
             {
                 "component": "VAlert",
                 "props": {
-                    "type": "error" if self._error else "info",
+                    "type": "error"
+                    if self._error
+                    else (
+                        "warning"
+                        if guard and guard.feed and not guard.feed.healthy()
+                        else "info"
+                    ),
                     "variant": "tonal",
                 },
                 "text": status,

@@ -3,10 +3,13 @@
     "name": "STRM 单人播放",
     "description": "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。",
     "labels": "媒体服务器",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png",
     "author": "edhnt455",
     "level": 1,
-    "history": {"v1.0.0": "支持 STRM 播放互斥、停止交接、暂停和断线超时。"}
+    "history": {
+      "v1.1.0": "新增可选绿联 STRM 进度采集与 115 直链入口互斥，默认关闭。修复设置项间距。",
+      "v1.0.0": "支持 STRM 播放互斥、停止交接、暂停和断线超时。"
+    }
   }
 }

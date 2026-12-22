@@ -2,6 +2,7 @@ import asyncio
 import socket
 import sys
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -15,8 +16,22 @@ from strmguard import Guard
 
 
 async def run():
+    def free_port():
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    gateway_port = free_port()
+    endpoint = f"http://127.0.0.1:{gateway_port}/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=abc"
+    probes = []
+
     async def emby(req):
         print(req.path)
+        if req.path.endswith("/redirect_url"):
+            probes.append(req.method)
+            return web.Response(
+                status=302, headers={"Location": str(server.make_url("/mock-cdn"))}
+            )
         if req.path.lower().endswith("/items"):
             id = req.query.get("Ids") or req.query["ids"]
             return web.json_response(
@@ -31,7 +46,7 @@ async def run():
                                 {
                                     "Id": "mediasource_" + id,
                                     "Protocol": "Http",
-                                    "Path": "http://127.0.0.1:9876/mock",
+                                    "Path": endpoint,
                                 }
                             ],
                         }
@@ -58,7 +73,7 @@ MediaServer:
   AUTH: lookup
 HTTPStrm:
   Enable: true
-  FinalURL: false
+  FinalURL: true
   PrefixList: ['/cloud/']
 """)
     proc = await asyncio.create_subprocess_exec(
@@ -69,7 +84,13 @@ HTTPStrm:
         stdout=asyncio.subprocess.DEVNULL,
     )
     await asyncio.sleep(1)
-    client = TestClient(TestServer(Guard(f"http://127.0.0.1:{port}", "lookup").app))
+    guard = Guard(
+        f"http://127.0.0.1:{port}", "lookup", mp=str(server.make_url("/")).rstrip("/")
+    )
+    client = TestClient(TestServer(guard.app))
+    gateway = TestServer(guard.gateway, port=gateway_port)
+    await gateway.start_server()
+    guard.feed.datagram_received(f"sg1 {int(time.time())} 0".encode(), ("127.0.0.1", 0))
     await client.start_server()
     try:
 
@@ -78,6 +99,10 @@ HTTPStrm:
                 f"/emby/Videos/{id}/stream?MediaSourceId=mediasource_{id}&api_key={user}",
                 allow_redirects=False,
             )
+            if r.status == 302:
+                assert r.headers["Location"].endswith("/mock-cdn"), (
+                    "MediaWarp fell back to unresolved MP link"
+                )
             print(r.status, r.headers.get("Location"), (await r.read())[:65])
             return r.status
 
@@ -89,7 +114,9 @@ HTTPStrm:
         )
         assert r.status == 204
         assert await play(1, "b") == 302
+        assert probes == ["HEAD", "HEAD"], probes
     finally:
+        await gateway.close()
         await client.close()
         await server.close()
         if proc.returncode is None:
