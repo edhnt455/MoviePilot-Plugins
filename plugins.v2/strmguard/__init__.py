@@ -20,6 +20,7 @@ DEFAULTS = {
     "ugos_timeout": "20",
     "pause": "300",
     "shared": False,
+    "fast_close": False,
     "db_role": "strmguard_reader",
     "mp_port": "23000",
     "gateway_port": "19091",
@@ -30,7 +31,7 @@ class STRMGuard(_PluginBase):
     plugin_name = "STRM 单人播放"
     plugin_desc = "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "1.2.3"
+    plugin_version = "1.2.4"
     plugin_author = "edhnt455"
     author_url = "https://github.com/edhnt455"
     plugin_config_prefix = "strmguard_"
@@ -67,6 +68,7 @@ class STRMGuard(_PluginBase):
                 int(cfg["timeout"]),
                 int(cfg["pause"]),
                 mp=mp,
+                fast_close=cfg["fast_close"] is True,
                 ugos_timeout=int(cfg["ugos_timeout"]) if mp else 20,
                 role=cfg["db_role"].strip() or DEFAULTS["db_role"],
             )
@@ -203,6 +205,18 @@ class STRMGuard(_PluginBase):
                         },
                     ]
                 )
+            if key == "ugos_timeout":
+                children.append(
+                    {
+                        "component": "VSwitch",
+                        "props": {
+                            "model": "fast_close",
+                            "label": "绿联退出快速释放（实验性，需只读挂载转码日志）",
+                            "color": "primary",
+                            "class": "mt-5",
+                        },
+                    }
+                )
             children.append(
                 {
                     "component": "VTextField",
@@ -236,6 +250,8 @@ class STRMGuard(_PluginBase):
                 status += f" · {guard.feed.status} · 查询异常 {guard.feed.errors} 次"
                 status += f" · 绿联与直链释放时间 {guard.ugos_timeout} 秒"
                 status += f" · 已识别 Emby 探测 {guard.feed.probes} 次"
+            if guard.fast_close:
+                status += f" · 绿联快速释放核验成功 {guard.close_hits} 次 · {guard.close_status}"
             if guard.lookup_errors:
                 status += f" · 媒体路径查询异常放行 {guard.lookup_errors} 次"
             status += f" · 本次运行已拦截 {guard.blocked} 次请求"

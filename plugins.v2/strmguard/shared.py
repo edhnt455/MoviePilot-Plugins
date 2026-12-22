@@ -27,7 +27,16 @@ WHERE play_history_recently_played_file_path ILIKE '%.strm'
 """
 
 
-async def last_ugos_play(role):
+RECENT = """
+SELECT play_history_last_access_time, play_history_recently_played_file_path
+FROM public.view_video_play_history
+WHERE play_history_recently_played_file_path ILIKE '%.strm'
+AND play_history_last_access_time > $1
+ORDER BY play_history_last_access_time DESC LIMIT 2
+"""
+
+
+async def last_ugos_play(role, since=None):
     import asyncpg
 
     conn = await asyncpg.connect(
@@ -44,9 +53,15 @@ async def last_ugos_play(role):
         },
     )
     try:
-        stamp = await conn.fetchval(SQL)
+        if since is not None:
+            rows = await conn.fetch(RECENT, since)
+            stamp = rows[0][0] if rows else 0
+        else:
+            stamp = await conn.fetchval(SQL)
         if not isinstance(stamp, int) or not 0 <= stamp <= time.time() + 3:
             raise ValueError("Invalid UGOS timestamp")
+        if since is not None:
+            return stamp, rows[0][1] if len(rows) == 1 else None
         return stamp
     finally:
         await conn.close(timeout=0.2)

@@ -2,6 +2,7 @@ import asyncio
 import json
 import socket
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -20,6 +21,38 @@ from strmguard.shared import last_ugos_play
 
 DIRECT = "/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=test"
 VIDEO = "/Videos/1/stream?api_key=one"
+
+
+def events(stamp):
+    task = "a" * 32
+    return (
+        f"warpGetInfoV2 call warpGetInfo start for </test.strm>, timestamp:{stamp - 6}100, taskID:{task}, srcType:2\n"
+        f"warpCloseV2 timestamp:{stamp}123, taskId:{task}, srcType:2\n"
+        f"TranscodeDestroy end taskId:{task}, cost:4(ms)\n"
+    ).encode()
+
+
+class EventTest(unittest.TestCase):
+    def test_match_only_completed_task(self):
+        from strmguard.close_event import matches
+
+        stamp = 1797944992
+        log = events(stamp)
+        start, close, done = log.splitlines(keepends=True)
+        for content, valid in [
+            (log, True),
+            (start + close, False),
+            (start + done, False),
+            (log + start, False),
+            (start + close.replace(b"a" * 32, b"b" * 32) + done, False),
+            (start + done + close, False),
+            (log.replace(b"/test", b"/other"), False),
+        ]:
+            self.assertEqual(
+                matches(content, b"/test.strm", stamp, stamp - 4, stamp + 1), valid
+            )
+        self.assertFalse(matches(log, b"/test.strm", stamp + 1, None, stamp + 2))
+        self.assertFalse(matches(log, b"/test.strm", stamp, stamp + 1, stamp + 2))
 
 
 class SharedTest(unittest.IsolatedAsyncioTestCase):
@@ -257,6 +290,62 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
             await self.play(self.emby, VIDEO + "&DeviceId=web&PlaySessionId=old"), 302
         )
 
+    async def test_confirmed_close(self):
+        self.guard.fast_close = True
+        self.db.return_value = (0, None)
+        self.assertEqual(await self.play(self.mp, DIRECT), 302)
+        self.guard.direct_start = self.now - 4
+        self.db.return_value = (self.now - 1, "/test.strm")
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "test.log"
+            with patch("strmguard.close_event.LOG", str(log)):
+                log.write_bytes(events(self.now - 1))
+                self.assertEqual(await self.play(self.emby, VIDEO), 302)
+                self.assertEqual(self.guard.close_hits, 1)
+                self.assertEqual(await self.play(self.mp, DIRECT), 429)
+
+    async def test_close_fallback(self):
+        self.guard.fast_close = True
+        self.db.return_value = (self.now - 1, "/test.strm")
+        with patch("strmguard.close_event.confirmed", side_effect=PermissionError):
+            self.assertEqual(await self.play(self.emby, VIDEO), 429)
+            self.assertIn("日志不可用", self.guard.close_status)
+        self.db.return_value = (self.now - 1, None)
+        self.assertEqual(await self.play(self.emby, VIDEO + "other"), 429)
+        self.assertEqual(self.guard.close_hits, 0)
+
+    async def test_close_after_local_expiry(self):
+        self.guard.fast_close = True
+        self.db.return_value = (self.now - 1, "/test.strm")
+        with patch("strmguard.close_event.confirmed", return_value=True):
+            self.assertEqual(await self.play(self.mp, DIRECT), 302)
+            self.assertEqual(self.guard.close_hits, 1)
+
+    async def test_close_rechecks_before_playback_info(self):
+        self.guard.fast_close = True
+        self.db.return_value = (0, None)
+        self.assertEqual(await self.play(self.mp, DIRECT), 302)
+        self.db.return_value = (self.now - 1, "/test.strm")
+        with patch("strmguard.close_event.confirmed", return_value=True):
+            await self.playback_info()
+            self.assertIsNone(self.guard.active())
+            self.assertEqual(await self.play(self.emby, VIDEO), 302)
+
+    async def test_close_db_error_keeps_direct(self):
+        self.guard.fast_close = True
+        self.db.return_value = (0, None)
+        self.assertEqual(await self.play(self.mp, DIRECT), 302)
+        self.db.side_effect = TimeoutError
+        self.assertEqual(await self.play(self.emby, VIDEO), 429)
+        self.assertIsNotNone(self.guard.active())
+        self.assertEqual(self.guard.feed.errors, 1)
+
+    async def test_close_disabled(self):
+        self.db.return_value = self.now - 1
+        with patch("strmguard.close_event.confirmed") as reader:
+            self.assertEqual(await self.play(self.emby, VIDEO), 429)
+            reader.assert_not_called()
+
     async def test_race(self):
         result = await asyncio.gather(
             self.play(self.mp, DIRECT), self.play(self.emby, VIDEO)
@@ -420,11 +509,14 @@ class ServiceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             Guard(*args, mp=mp, ugos_timeout=9)
         guard = Guard(*args, timeout=90, pause=240, mp=mp, ugos_timeout=10)
-        self.assertEqual((guard.timeout, guard.pause, guard.ugos_timeout), (90, 240, 10))
+        self.assertEqual(
+            (guard.timeout, guard.pause, guard.ugos_timeout), (90, 240, 10)
+        )
 
     def test_gateway_startup(self):
         plugin = STRMGuard()
         self.assertFalse(plugin.get_form()[1]["shared"])
+        self.assertFalse(plugin.get_form()[1]["fast_close"])
         with socket.socket() as a, socket.socket() as b:
             a.bind(("127.0.0.1", 0))
             b.bind(("127.0.0.1", 0))

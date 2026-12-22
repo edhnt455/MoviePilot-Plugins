@@ -18,6 +18,7 @@ from aiohttp import (
 from multidict import CIMultiDict
 from yarl import URL
 
+from . import close_event
 from .shared import REDIRECT, UGOS, Shared, fingerprint, last_ugos_play, session_recent
 
 # aiohttp 3.12 used string keys for request-local state.
@@ -99,6 +100,7 @@ class Guard:
         mp=None,
         role="strmguard_reader",
         ugos_timeout=20,
+        fast_close=False,
     ):
         self.base = upstream.rstrip("/")
         parsed = urlsplit(self.base)
@@ -115,6 +117,10 @@ class Guard:
         if mp and ugos_timeout < 10:
             raise ValueError("绿联释放时间至少 10 秒")
         self.ugos_timeout = ugos_timeout
+        self.fast_close = bool(mp and fast_close)
+        self.close_hits = 0
+        self.close_status = "等待绿联播放记录"
+        self.direct_start = None
         self.mp = mp
         self.feed = Shared(role) if mp else None
         self.gateway = None
@@ -174,7 +180,8 @@ class Guard:
         if key and not req.get(CACHED):
             if len(self.denied) >= 256:
                 self.denied.pop(next(iter(self.denied)))
-            until = time.time() + 3
+            fast = self.fast_close and self.last_reason in ("直链名额", "绿联近期记录")
+            until = time.time() + (1 if fast else 3)
             self.denied[key] = (
                 min(until, req.get(GREEN_UNTIL, until)),
                 self.last_reason,
@@ -205,6 +212,8 @@ class Guard:
         if not old:
             self.denied.clear()
         duration = self.ugos_timeout if owner == UGOS else self.timeout
+        if owner == UGOS:
+            self.direct_start = time.time()
         self.lease = Lease(
             owner, item, session, time.monotonic() + duration, source=source
         )
@@ -362,11 +371,48 @@ class Guard:
             raise ValueError("Incomplete session")
         return False
 
+    async def green_status(self):
+        if not self.fast_close:
+            return await last_ugos_play(self.feed.role)
+        active = self.active()
+        direct = active if active and active.owner == UGOS else None
+        started = self.direct_start if direct else None
+        stamp, path = await last_ugos_play(
+            self.feed.role, int(time.time()) - self.ugos_timeout
+        )
+        if not path or not stamp or time.time() - stamp >= self.ugos_timeout:
+            return stamp
+        try:
+            closed = await asyncio.wait_for(
+                asyncio.to_thread(
+                    close_event.confirmed, path, stamp, started, time.time()
+                ),
+                0.5,
+            )
+        except (OSError, ValueError, TimeoutError):
+            self.close_status = "日志不可用，按超时释放"
+            return stamp
+        if not closed:
+            self.close_status = "未匹配关闭事件，按超时释放"
+            return stamp
+        if direct:
+            if self.lease is not direct:
+                return stamp
+            self.lease = None
+            self.feed.pair = None
+            self.denied.clear()
+        self.close_hits += 1
+        self.close_status = "已匹配关闭事件"
+        return 0
+
+    def can_recheck(self, lease):
+        return self.fast_close and lease and lease.owner == UGOS
+
     async def check_platforms(self, req, owner):
         # Keep independent results: a failed lookup never erases a positive one.
         emby, green = await asyncio.gather(
             asyncio.wait_for(self.emby_busy(req, owner), timeout=2),
-            asyncio.wait_for(last_ugos_play(self.feed.role), timeout=2),
+            asyncio.wait_for(self.green_status(), timeout=2),
             return_exceptions=True,
         )
         failed = [
@@ -459,7 +505,11 @@ class Guard:
         probe = await self.emby_probe(req, key)
         if probe:
             ticket, owner, until, playback_req, source = probe
-            if active and not active.matches(owner, playback_req[ITEM], "", source):
+            if (
+                active
+                and not self.can_recheck(active)
+                and not active.matches(owner, playback_req[ITEM], "", source)
+            ):
                 self.reject()
             await self.check_platforms(playback_req, owner)
             active = self.active()
@@ -473,7 +523,8 @@ class Guard:
                 self.feed.probes += 1
                 return None
         else:
-            if self.active():
+            active = self.active()
+            if active and not self.can_recheck(active):
                 self.reject()
             if key:
                 self.retry(req, (UGOS, key, peer))
@@ -545,6 +596,8 @@ class Guard:
             if match or conflict:
                 strm, target = await self.lookup_media(source)
             if playback:
+                if strm and self.can_recheck(self.active()):
+                    await self.check_platforms(req, owner)
                 current = self.active()
                 if (
                     strm
@@ -562,7 +615,7 @@ class Guard:
                     )
             elif strm:
                 old = self.active()
-                if self.feed and not old:
+                if self.feed and (not old or self.can_recheck(old)):
                     await self.check_platforms(req, owner)
                 held = self.reserve(owner, item, session, source)
                 if self.feed:
