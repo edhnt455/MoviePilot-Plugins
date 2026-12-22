@@ -276,6 +276,42 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         with patch("time.time", return_value=self.now + 121):
             self.assertEqual(await self.play(self.emby, VIDEO), 302)
 
+    async def test_short_green_handoff(self):
+        self.assertEqual(await self.play(self.mp, DIRECT), 302)
+        self.assertAlmostEqual(
+            self.guard.active().expires - time.monotonic(), 20, delta=1
+        )
+        self.assertEqual(await self.play(self.emby, VIDEO), 429)
+        self.guard.lease.expires = 0
+        self.db.return_value = self.now
+        with patch("time.time", return_value=self.now + 19) as clock:
+            self.assertEqual(await self.play(self.emby, VIDEO), 429)
+            self.assertEqual(self.guard.last_reason, "绿联近期记录")
+            clock.return_value += 1
+            self.assertEqual(await self.play(self.emby, VIDEO), 302)
+        self.assertAlmostEqual(
+            self.guard.active().expires - time.monotonic(), 120, delta=1
+        )
+
+    async def test_green_still_playing(self):
+        with patch("time.time", return_value=self.now) as clock:
+            for elapsed in (0, 25, 55, 130):
+                clock.return_value = self.now + elapsed
+                self.db.return_value = clock.return_value - 5
+                self.assertEqual(await self.play(self.emby, VIDEO), 429)
+            clock.return_value += 30
+            self.assertEqual(await self.play(self.emby, VIDEO), 302)
+
+    async def test_custom_green_timeout(self):
+        self.guard.ugos_timeout = 45
+        self.db.return_value = self.now - 30
+        self.assertEqual(await self.play(self.emby, VIDEO), 429)
+        with patch("time.time", return_value=self.now + 16):
+            self.assertEqual(await self.play(self.mp, DIRECT), 302)
+        self.assertAlmostEqual(
+            self.guard.active().expires - time.monotonic(), 45, delta=1
+        )
+
     async def test_emby_first(self):
         self.assertEqual(await self.play(self.emby, VIDEO), 302)
         self.assertEqual(await self.play(self.mp, DIRECT, "HEAD"), 429)
@@ -378,6 +414,14 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ServiceTest(unittest.TestCase):
+    def test_green_configuration(self):
+        args = ("http://127.0.0.1:9000", "test")
+        mp = "http://127.0.0.1:23000"
+        with self.assertRaises(ValueError):
+            Guard(*args, mp=mp, ugos_timeout=9)
+        guard = Guard(*args, timeout=90, pause=240, mp=mp, ugos_timeout=10)
+        self.assertEqual((guard.timeout, guard.pause, guard.ugos_timeout), (90, 240, 10))
+
     def test_gateway_startup(self):
         plugin = STRMGuard()
         self.assertFalse(plugin.get_form()[1]["shared"])
@@ -398,6 +442,8 @@ class ServiceTest(unittest.TestCase):
             )
             self.assertTrue(plugin.get_state())
             self.assertIn("等待首次", plugin.get_page()[0]["text"])
+            self.assertIn("绿联与直链释放时间 20 秒", plugin.get_page()[0]["text"])
+            self.assertEqual(plugin.get_form()[1]["ugos_timeout"], "20")
             self.assertEqual(
                 json.loads((ROOT / "package.v2.json").read_text())["STRMGuard"][
                     "version"

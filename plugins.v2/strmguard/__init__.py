@@ -17,6 +17,7 @@ DEFAULTS = {
     "upstream": "",
     "key": "",
     "timeout": "120",
+    "ugos_timeout": "20",
     "pause": "300",
     "shared": False,
     "db_role": "strmguard_reader",
@@ -29,7 +30,7 @@ class STRMGuard(_PluginBase):
     plugin_name = "STRM 单人播放"
     plugin_desc = "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "1.2.2"
+    plugin_version = "1.2.3"
     plugin_author = "edhnt455"
     author_url = "https://github.com/edhnt455"
     plugin_config_prefix = "strmguard_"
@@ -66,6 +67,7 @@ class STRMGuard(_PluginBase):
                 int(cfg["timeout"]),
                 int(cfg["pause"]),
                 mp=mp,
+                ugos_timeout=int(cfg["ugos_timeout"]) if mp else 20,
                 role=cfg["db_role"].strip() or DEFAULTS["db_role"],
             )
         except (ValueError, TypeError, AttributeError):
@@ -142,8 +144,8 @@ class STRMGuard(_PluginBase):
                 "例如 http://127.0.0.1:9000，填写实际地址，不带 /emby",
             ),
             ("key", "Emby API Key", "用于在服务端查询原始文件路径"),
-            ("timeout", "失联释放时间（秒）", "至少 10 秒，需播放器持续上报进度"),
-            ("pause", "暂停保留时间（秒）", "从首次暂停上报开始计算，至少 10 秒"),
+            ("timeout", "Emby 失联释放时间（秒）", "至少 10 秒，需播放器持续上报进度"),
+            ("pause", "Emby 暂停保留时间（秒）", "从首次暂停上报开始计算，至少 10 秒"),
         ]
         children = [
             {
@@ -170,6 +172,11 @@ class STRMGuard(_PluginBase):
                 "db_role",
                 "绿联数据库角色",
                 "填写已获授权的只读角色，需可查询播放历史视图。插件不会创建账号。",
+            ),
+            (
+                "ugos_timeout",
+                "绿联与直链释放时间（秒）",
+                "默认 20 秒，至少 10 秒。按最后一次绿联记录或直链占位计时，电视端上报较慢时请调大。",
             ),
             (
                 "gateway_port",
@@ -227,6 +234,7 @@ class STRMGuard(_PluginBase):
                 status = f"STRM {state} · {source} · 若无新上报，约 {max(0, int(lease.expires - time.monotonic()))} 秒后释放"
             if guard.feed:
                 status += f" · {guard.feed.status} · 查询异常 {guard.feed.errors} 次"
+                status += f" · 绿联与直链释放时间 {guard.ugos_timeout} 秒"
                 status += f" · 已识别 Emby 探测 {guard.feed.probes} 次"
             if guard.lookup_errors:
                 status += f" · 媒体路径查询异常放行 {guard.lookup_errors} 次"

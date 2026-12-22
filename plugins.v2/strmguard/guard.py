@@ -25,6 +25,7 @@ request_key = getattr(web, "RequestKey", str)
 ITEM = request_key("item")
 RETRY_KEY = request_key("retry_key")
 CACHED = request_key("cached")
+GREEN_UNTIL = request_key("green_until")
 
 VIDEO = re.compile(
     r"/videos/(\d+)/(?:stream|original|master|main|index|live|hls1?|universal)(?:[./].*)?$"
@@ -97,6 +98,7 @@ class Guard:
         *,
         mp=None,
         role="strmguard_reader",
+        ugos_timeout=20,
     ):
         self.base = upstream.rstrip("/")
         parsed = urlsplit(self.base)
@@ -110,6 +112,9 @@ class Guard:
             raise ValueError("MediaWarp 地址无效")
         if not api_key or timeout < 10 or pause < 10:
             raise ValueError("请填写 Emby API Key，超时至少 10 秒")
+        if mp and ugos_timeout < 10:
+            raise ValueError("绿联释放时间至少 10 秒")
+        self.ugos_timeout = ugos_timeout
         self.mp = mp
         self.feed = Shared(role) if mp else None
         self.gateway = None
@@ -169,7 +174,11 @@ class Guard:
         if key and not req.get(CACHED):
             if len(self.denied) >= 256:
                 self.denied.pop(next(iter(self.denied)))
-            self.denied[key] = (time.time() + 3, self.last_reason)
+            until = time.time() + 3
+            self.denied[key] = (
+                min(until, req.get(GREEN_UNTIL, until)),
+                self.last_reason,
+            )
 
     def reject(self, reason=None):
         if reason is None:
@@ -195,8 +204,9 @@ class Guard:
             session = old.session
         if not old:
             self.denied.clear()
+        duration = self.ugos_timeout if owner == UGOS else self.timeout
         self.lease = Lease(
-            owner, item, session, time.monotonic() + self.timeout, source=source
+            owner, item, session, time.monotonic() + duration, source=source
         )
         return self.lease, old
 
@@ -371,8 +381,11 @@ class Guard:
             self.feed.status = "最近一次双端查询成功"
         if emby is True:
             self.reject("Emby 会话")
-        if isinstance(green, int) and green > 0 and time.time() - green < self.timeout:
-            self.reject("绿联近期记录")
+        if isinstance(green, int) and green > 0:
+            until = green + self.ugos_timeout
+            if time.time() < until:
+                req[GREEN_UNTIL] = until
+                self.reject("绿联近期记录")
 
     async def handle_mp(self, req):
         try:

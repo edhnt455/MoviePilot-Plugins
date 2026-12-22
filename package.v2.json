@@ -3,11 +3,12 @@
     "name": "STRM 单人播放",
     "description": "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。",
     "labels": "媒体服务器",
-    "version": "1.2.2",
+    "version": "1.2.3",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png",
     "author": "edhnt455",
     "level": 1,
     "history": {
+      "v1.2.3": "绿联播放记录和直链占位独立计时，默认 20 秒，可单独配置。Emby 超时设置保持不变。",
       "v1.2.2": "同一浏览器多个标签页共用一个 STRM 名额，切片前需先停止。重复拒绝冷却 3 秒，详情显示冷却命中次数。",
       "v1.2.1": "识别 Emby 开播期间的同资源 ffprobe 探测，修复 Web 设备识别，详情展示拦截原因和探测次数。",
       "v1.2.0": "按需核验 Emby 和绿联，取消常驻采集。查询异常跳过故障项，明确占用仍拦截。",
