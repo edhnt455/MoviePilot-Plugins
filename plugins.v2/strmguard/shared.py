@@ -1,11 +1,9 @@
 """UGOS feedback and request correlation. All mutations run on Guard's event loop."""
 
-import asyncio
 import hashlib
 import time
+from datetime import UTC, datetime
 from urllib.parse import parse_qs, urlsplit
-
-from aiohttp import web
 
 REDIRECT = "/api/v1/plugin/p115strmhelper/redirect_url"
 UGOS = b"ugos"
@@ -22,37 +20,56 @@ def fingerprint(raw, ua):
     return hashlib.sha256((codes[0] + "\0" + ua).encode()).digest()
 
 
-class Heartbeat(asyncio.DatagramProtocol):
-    def __init__(self):
-        self.seen = None
-        self.latest = 0
+SQL = """
+SELECT coalesce(max(play_history_last_access_time), 0)
+FROM public.view_video_play_history
+WHERE play_history_recently_played_file_path ILIKE '%.strm'
+"""
+
+
+async def last_ugos_play(role):
+    import asyncpg
+
+    conn = await asyncpg.connect(
+        host="127.0.0.1",
+        port=5433,
+        database="video",
+        user=role,
+        timeout=0.7,
+        command_timeout=0.8,
+        server_settings={
+            "default_transaction_read_only": "on",
+            "statement_timeout": "800",
+            "application_name": "STRMGuard",
+        },
+    )
+    try:
+        stamp = await conn.fetchval(SQL)
+        if not isinstance(stamp, int) or not 0 <= stamp <= time.time() + 3:
+            raise ValueError("Invalid UGOS timestamp")
+        return stamp
+    finally:
+        await conn.close(timeout=0.2)
+
+
+def session_recent(row, timeout, pause):
+    state = row.get("PlayState") or {}
+    stamp = row.get("LastPlaybackCheckIn") or row.get("LastActivityDate")
+    if not stamp:
+        return not state.get("IsPaused")
+    dt = datetime.fromisoformat(stamp)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return time.time() - dt.timestamp() < (pause if state.get("IsPaused") else timeout)
+
+
+class Shared:
+    def __init__(self, role):
+        self.role = role
         self.pair = None
         self.pending = {}
-
-    def datagram_received(self, data, addr):
-        if addr[0] != "127.0.0.1" or len(data) > 64:
-            return
-        try:
-            tag, sent, stamp = data.split()
-            sent, stamp = int(sent), int(stamp)
-        except ValueError:
-            return
-        if tag != b"sg1" or abs(time.time() - sent) > 10 or not 0 <= stamp <= sent + 3:
-            return
-        self.seen = time.monotonic()
-        self.latest = max(self.latest, stamp)
-
-    def healthy(self):
-        return self.seen is not None and time.monotonic() - self.seen < 20
-
-    def require(self):
-        if not self.healthy():
-            raise web.HTTPServiceUnavailable(
-                text="UGOS heartbeat unavailable", headers={"Cache-Control": "no-store"}
-            )
-
-    def remaining(self, timeout):
-        return max(0, self.latest + timeout - time.time())
+        self.status = "等待首次 STRM 请求"
+        self.errors = 0
 
     def consume_head(self, key, owner):
         for ticket, (wanted, user, until) in list(self.pending.items()):

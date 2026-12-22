@@ -124,7 +124,8 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_failure(self):
         self.assertEqual((await self.play("a", 4)).status, 403)
-        self.assertEqual((await self.play("a", 9)).status, 503)
+        self.assertEqual((await self.play("a", 9)).status, 302)
+        self.assertEqual(self.guard.lookup_errors, 1)
         self.assertIsNone(self.guard.active())
         self.assertEqual((await self.play("b")).status, 302)
 

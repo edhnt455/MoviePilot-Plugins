@@ -5,18 +5,18 @@ import sys
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "plugins.v2"))
-sys.path.insert(0, str(ROOT / "ugos"))
+
 sys.modules.setdefault("app.plugins", Mock(_PluginBase=object))
 sys.modules.setdefault("app.log", Mock())
-import heartbeat
 from strmguard import Guard, STRMGuard
+from strmguard.shared import last_ugos_play
 
 DIRECT = "/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=test"
 VIDEO = "/Videos/1/stream?api_key=one"
@@ -25,8 +25,19 @@ VIDEO = "/Videos/1/stream?api_key=one"
 class SharedTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directs = 0
+        self.sessions = []
+        self.checks = 0
+        self.db = AsyncMock(return_value=0)
+        reader = patch("strmguard.guard.last_ugos_play", self.db)
+        reader.start()
+        self.addCleanup(reader.stop)
 
         async def upstream(req):
+            if req.path == "/emby/Sessions":
+                self.checks += 1
+                if self.sessions is None:
+                    return web.Response(status=503)
+                return web.json_response(self.sessions)
             if req.path == "/emby/Items":
                 id = req.query["Ids"]
                 return web.json_response(
@@ -60,19 +71,12 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.mp = TestClient(TestServer(self.guard.gateway))
         await self.emby.start_server()
         await self.mp.start_server()
-        self.feed = self.guard.feed
         self.now = int(time.time())
-        self.beat(0)
 
     async def asyncTearDown(self):
         await self.mp.close()
         await self.emby.close()
         await self.up.close()
-
-    def beat(self, stamp):
-        self.feed.datagram_received(
-            f"sg1 {self.now} {stamp}".encode(), ("127.0.0.1", 5555)
-        )
 
     async def play(self, client, url, method="GET"):
         r = await client.request(
@@ -95,7 +99,7 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.play(self.mp, DIRECT), 429)
         self.assertEqual(self.directs, 1)
         self.guard.lease.expires = 0
-        self.beat(self.now - 5)
+        self.db.return_value = self.now - 5
         self.assertEqual(await self.play(self.emby, VIDEO), 429)
         with patch("time.time", return_value=self.now + 121):
             self.assertEqual(await self.play(self.emby, VIDEO), 302)
@@ -129,24 +133,74 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.play(self.mp, DIRECT + "&fail=1"), 404)
         self.assertEqual(await self.play(self.emby, VIDEO), 302)
 
-    async def test_feed_offline(self):
-        self.feed.seen -= 25
-        for packet in [
-            b"malformed",
-            b"sg1 1 0",
-            f"sg1 {self.now} {self.now + 300}".encode(),
-        ]:
-            self.feed.datagram_received(packet, ("127.0.0.1", 1111))
-        self.assertEqual(await self.play(self.mp, DIRECT), 503)
-        self.assertEqual(await self.play(self.emby, VIDEO), 503)
+    async def test_no_idle_or_local_checks(self):
         self.assertEqual(await self.play(self.emby, "/Videos/2/stream"), 206)
         self.assertEqual(await self.play(self.mp, "/"), 200)
-        self.beat(0)
+        self.assertEqual(self.checks, 0)
+        self.db.assert_not_awaited()
         self.assertEqual(await self.play(self.emby, VIDEO), 302)
+        self.assertEqual(await self.play(self.emby, VIDEO), 302)
+        self.assertEqual(self.checks, 1)
+        self.db.assert_awaited_once()
+        self.assertEqual(await self.play(self.mp, DIRECT), 429)
+        self.assertEqual(self.checks, 2)
+        self.assertEqual(self.db.await_count, 2)
+
+    async def test_both_unavailable(self):
+        self.sessions = None
+        self.db.side_effect = TimeoutError
+        self.assertEqual(await self.play(self.mp, DIRECT), 302)
+        self.assertEqual(self.guard.feed.errors, 1)
+        self.assertEqual(await self.play(self.emby, VIDEO), 429)
+
+    async def test_emby_fault_allows(self):
+        self.sessions = None
+        self.assertEqual(await self.play(self.emby, VIDEO), 302)
+        self.assertIn("Emby", self.guard.feed.status)
+
+    async def test_db_fault_allows(self):
+        self.db.side_effect = ConnectionRefusedError
+        self.assertEqual(await self.play(self.mp, DIRECT), 302)
+        self.assertIn("绿联", self.guard.feed.status)
+
+    async def test_emby_active_despite_db_error(self):
+        self.db.side_effect = OSError
+        self.sessions = [
+            {},
+            {"NowPlayingItem": {"Path": "film.mkv", "Id": "2"}},
+            {"NowPlayingItem": {"Id": "1"}},
+        ]
+        self.assertEqual(await self.play(self.mp, DIRECT), 429)
+
+    async def test_green_active_despite_emby_error(self):
+        self.db.return_value = self.now - 5
+        self.sessions = None
+        self.assertEqual(await self.play(self.emby, VIDEO), 429)
+
+    async def test_pause_and_stale(self):
+        self.sessions = [
+            {
+                "NowPlayingItem": {"Path": "a.strm"},
+                "LastActivityDate": "2026-01-01T00:00:00Z",
+                "PlayState": {"IsPaused": True},
+            }
+        ]
+        with patch("time.time", return_value=1767225600 + 180):
+            self.assertEqual(await self.play(self.mp, DIRECT), 429)
+        with patch("time.time", return_value=1767225600 + 301):
+            self.assertEqual(await self.play(self.mp, DIRECT), 302)
+
+    async def test_same_play_id(self):
+        self.sessions = [
+            {
+                "NowPlayingItem": {"Path": "a.strm"},
+                "PlayState": {"PlaySessionId": "same"},
+            }
+        ]
+        self.assertEqual(await self.play(self.emby, VIDEO + "&PlaySessionId=same"), 302)
 
     async def test_existing_activity_on_restart(self):
-        self.beat(self.now)
-        self.beat(0)
+        self.db.return_value = self.now
         self.assertEqual(await self.play(self.emby, VIDEO), 429)
         self.assertEqual(await self.play(self.mp, DIRECT), 429)
 
@@ -171,14 +225,7 @@ class ServiceTest(unittest.TestCase):
                 }
             )
             self.assertTrue(plugin.get_state())
-            self.assertIn("离线", plugin.get_page()[0]["text"])
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.sendto(f"sg1 {int(time.time())} 0".encode(), ("127.0.0.1", 19092))
-            for _ in range(30):
-                if plugin._guard.feed.healthy():
-                    break
-                time.sleep(0.02)
-            self.assertIn("在线", plugin.get_page()[0]["text"])
+            self.assertIn("等待首次", plugin.get_page()[0]["text"])
             self.assertEqual(
                 json.loads((ROOT / "package.v2.json").read_text())["STRMGuard"][
                     "version"
@@ -188,14 +235,22 @@ class ServiceTest(unittest.TestCase):
         finally:
             plugin.stop_service()
 
-    def test_reader(self):
-        with patch.object(heartbeat.subprocess, "run") as call:
-            call.return_value.stdout = "0\n"
-            self.assertEqual(heartbeat.sample(), 0)
-            self.assertIn(
-                "default_transaction_read_only=on",
-                call.call_args.kwargs["env"]["PGOPTIONS"],
+
+class ReaderTest(unittest.IsolatedAsyncioTestCase):
+    async def test_reader(self):
+        conn = AsyncMock()
+        conn.fetchval.return_value = 0
+        driver = Mock(connect=AsyncMock(return_value=conn))
+        with patch.dict(sys.modules, {"asyncpg": driver}):
+            self.assertEqual(await last_ugos_play("reader"), 0)
+            args = driver.connect.call_args.kwargs
+            self.assertEqual(
+                args["server_settings"]["default_transaction_read_only"], "on"
             )
-            call.return_value.stdout = "9999999999999"
+            self.assertEqual(args["user"], "reader")
+            self.assertIn("ILIKE '%.strm'", conn.fetchval.call_args.args[0])
+            conn.close.assert_awaited_once()
+            conn.fetchval.return_value = 9999999999999
             with self.assertRaises(ValueError):
-                heartbeat.sample()
+                await last_ugos_play("reader")
+            self.assertEqual(conn.close.await_count, 2)

@@ -18,7 +18,7 @@ from aiohttp import (
 from multidict import CIMultiDict
 from yarl import URL
 
-from .shared import REDIRECT, UGOS, Heartbeat, fingerprint
+from .shared import REDIRECT, UGOS, Shared, fingerprint, last_ugos_play, session_recent
 
 VIDEO = re.compile(
     r"/videos/(\d+)/(?:stream|original|master|main|index|live|hls1?|universal)(?:[./].*)?$"
@@ -72,7 +72,16 @@ class Lease:
 
 
 class Guard:
-    def __init__(self, upstream, api_key, timeout=120, pause=300, *, mp=None):
+    def __init__(
+        self,
+        upstream,
+        api_key,
+        timeout=120,
+        pause=300,
+        *,
+        mp=None,
+        role="strmguard_reader",
+    ):
         self.base = upstream.rstrip("/")
         parsed = urlsplit(self.base)
         if (
@@ -86,7 +95,7 @@ class Guard:
         if not api_key or timeout < 10 or pause < 10:
             raise ValueError("请填写 Emby API Key，超时至少 10 秒")
         self.mp = mp
-        self.feed = Heartbeat() if mp else None
+        self.feed = Shared(role) if mp else None
         self.gateway = None
         if mp:
             self.gateway = web.Application(client_max_size=32 * 1024**2)
@@ -95,6 +104,7 @@ class Guard:
         self.timeout, self.pause = timeout, pause
         self.lease = None
         self.blocked = 0
+        self.lookup_errors = 0
         self.app = web.Application(client_max_size=32 * 1024**2)
         self.app.cleanup_ctx.append(self.client)
         self.app.router.add_route("*", "/{path:.*}", self.handle)
@@ -113,10 +123,6 @@ class Guard:
         lease = self.lease
         if lease and lease.expires > time.monotonic():
             return lease
-        if self.feed:
-            remaining = self.feed.remaining(self.timeout)
-            if remaining:
-                return Lease(UGOS, "", "", time.monotonic() + remaining)
         return None
 
     def reject(self):
@@ -133,8 +139,6 @@ class Guard:
             raise web.HTTPUnauthorized(text="Missing Emby token")
         if old and old.owner != owner:
             self.reject()
-        if self.feed and not old:
-            self.feed.require()
         if old and old.item == item and not session:
             session = old.session
         self.lease = Lease(owner, item, session, time.monotonic() + self.timeout)
@@ -181,7 +185,7 @@ class Guard:
                 "Accept-Encoding": "identity",
             },
             allow_redirects=False,
-            timeout=ClientTimeout(total=6),
+            timeout=ClientTimeout(total=1.5),
         ) as resp:
             if resp.status != 200:
                 raise web.HTTPServiceUnavailable(text="Emby item lookup failed")
@@ -204,13 +208,93 @@ class Guard:
                     return True, media.get("Path") or ""
             return True, ""
 
+    async def emby_busy(self, req, owner):
+        async with self.http.get(
+            self.base + "/emby/Sessions",
+            headers={
+                "X-Emby-Token": self.key,
+                "Accept-Encoding": "identity",
+                "Accept": "application/json",
+            },
+            allow_redirects=False,
+            timeout=ClientTimeout(total=1.3),
+        ) as resp:
+            if resp.status != 200:
+                raise ValueError("Sessions unavailable")
+            rows = await resp.json(content_type=None)
+        if not isinstance(rows, list):
+            raise TypeError("Invalid session list")
+        args = {k.lower(): v for k, v in req.query.items()}
+        play_id = args.get("playsessionid")
+        device = args.get("deviceid") or req.headers.get("X-Emby-Device-Id")
+        missing = set()
+        invalid = False
+        for row in rows:
+            try:
+                item = row.get("NowPlayingItem")
+                if not item or not session_recent(row, self.timeout, self.pause):
+                    continue
+                state = row.get("PlayState") or {}
+                if owner != UGOS:
+                    if play_id and play_id == (
+                        state.get("PlaySessionId") or row.get("PlaySessionId")
+                    ):
+                        continue
+                    if device and device == row.get("DeviceId"):
+                        continue
+                source = str(
+                    state.get("MediaSourceId") or item.get("Id") or ""
+                ).removeprefix("mediasource_")
+                path = item.get("Path")
+                if path and str(path).lower().endswith(".strm"):
+                    return True
+                if not path or "://" in str(path) or source != str(item.get("Id")):
+                    if source.isdecimal():
+                        missing.add(source)
+                    else:
+                        invalid = True
+            except (AttributeError, ValueError, TypeError, OverflowError):
+                invalid = True
+        if missing:
+            results = await asyncio.gather(
+                *(self.media(i) for i in missing), return_exceptions=True
+            )
+            if any(isinstance(r, tuple) and r[0] for r in results):
+                return True
+            invalid |= any(isinstance(r, Exception) for r in results)
+        if invalid:
+            raise ValueError("Incomplete session")
+        return False
+
+    async def check_platforms(self, req, owner):
+        # Keep independent results: a failed lookup never erases a positive one.
+        emby, green = await asyncio.gather(
+            asyncio.wait_for(self.emby_busy(req, owner), timeout=2),
+            asyncio.wait_for(last_ugos_play(self.feed.role), timeout=2),
+            return_exceptions=True,
+        )
+        failed = [
+            name
+            for name, value in (("Emby", emby), ("绿联", green))
+            if isinstance(value, Exception)
+        ]
+        if failed:
+            self.feed.errors += 1
+            self.feed.status = "/".join(failed) + " 查询异常，已跳过异常项"
+        else:
+            self.feed.status = "最近一次双端查询成功"
+        if emby is True or (
+            isinstance(green, int) and green > 0 and time.time() - green < self.timeout
+        ):
+            self.reject()
+
     async def handle_mp(self, req):
         try:
             return await self.proxy(req, mp=True)
         except (TimeoutError, ClientError, OSError):
             raise web.HTTPBadGateway(text="MoviePilot unreachable") from None
 
-    def admit_direct(self, req):
+    async def admit_direct(self, req):
         key = fingerprint(req.raw_path, req.headers.get("User-Agent", ""))
         active = self.active()
         peer = (
@@ -239,8 +323,10 @@ class Guard:
             ):
                 self.feed.pair = None
                 return None
+        await self.check_platforms(req, UGOS)
+        # Another request can claim this slot while the two checks are running.
+        if self.active():
             self.reject()
-        self.feed.require()
         self.feed.pair = None
         held = self.reserve(UGOS, "", "")
         if req.method == "HEAD" and key:
@@ -277,13 +363,31 @@ class Guard:
         ticket = None
         if mp:
             if direct:
-                held = self.admit_direct(req)
+                held = await self.admit_direct(req)
         elif match and req.method in ("GET", "POST"):
             source = query.get("mediasourceid", "").lower().removeprefix("mediasource_")
             if not source.isdecimal():
                 source = match[1]
-            strm, target = await self.media(source)
+            try:
+                strm, target = await self.media(source)
+            except (
+                ClientError,
+                TimeoutError,
+                OSError,
+                web.HTTPServiceUnavailable,
+                AttributeError,
+                TypeError,
+                ValueError,
+            ):
+                # A path lookup failure must not take down local playback.
+                strm, target = False, ""
+                self.lookup_errors += 1
             if strm:
+                old = self.active()
+                if self.feed and not (
+                    old and old.owner == owner and old.item == match[1]
+                ):
+                    await self.check_platforms(req, owner)
                 held = self.reserve(owner, match[1], query.get("playsessionid", ""))
                 if self.feed:
                     key = fingerprint(target, req.headers.get("User-Agent", ""))

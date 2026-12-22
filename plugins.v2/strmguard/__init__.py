@@ -19,6 +19,7 @@ DEFAULTS = {
     "timeout": "120",
     "pause": "300",
     "shared": False,
+    "db_role": "strmguard_reader",
     "mp_port": "23000",
     "gateway_port": "19091",
 }
@@ -28,7 +29,7 @@ class STRMGuard(_PluginBase):
     plugin_name = "STRM 单人播放"
     plugin_desc = "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_author = "edhnt455"
     author_url = "https://github.com/edhnt455"
     plugin_config_prefix = "strmguard_"
@@ -65,6 +66,7 @@ class STRMGuard(_PluginBase):
                 int(cfg["timeout"]),
                 int(cfg["pause"]),
                 mp=mp,
+                role=cfg["db_role"].strip() or DEFAULTS["db_role"],
             )
         except (ValueError, TypeError, AttributeError):
             self._error = (
@@ -81,13 +83,9 @@ class STRMGuard(_PluginBase):
                 guard.app, access_log=None, shutdown_timeout=2, auto_decompress=False
             )
             gateway = None
-            udp = None
             try:
                 await runner.setup()
                 if guard.feed:
-                    udp, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-                        lambda: guard.feed, local_addr=("127.0.0.1", 19092)
-                    )
                     gateway = web.AppRunner(
                         guard.gateway,
                         access_log=None,
@@ -101,8 +99,6 @@ class STRMGuard(_PluginBase):
                 while not self._stop.is_set():
                     await asyncio.sleep(0.2)
             finally:
-                if udp:
-                    udp.close()
                 if gateway:
                     await gateway.cleanup()
                 await runner.cleanup()
@@ -171,6 +167,11 @@ class STRMGuard(_PluginBase):
                 "仅跨平台模式使用，填写宿主机上的 HTTP 端口",
             ),
             (
+                "db_role",
+                "绿联数据库角色",
+                "填写已获授权的只读角色，需可查询播放历史视图。插件不会创建账号。",
+            ),
+            (
                 "gateway_port",
                 "MoviePilot 代理端口",
                 "仅跨平台模式使用，供原 MoviePilot 域名反代转发",
@@ -183,7 +184,7 @@ class STRMGuard(_PluginBase):
                             "component": "VSwitch",
                             "props": {
                                 "model": "shared",
-                                "label": "绿联与 Emby 共用名额（需先安装采集服务）",
+                                "label": "绿联与 Emby 共用名额（按需查询）",
                                 "color": "primary",
                                 "class": "mt-5",
                             },
@@ -191,7 +192,7 @@ class STRMGuard(_PluginBase):
                         {
                             "component": "VAlert",
                             "props": {"type": "warning", "variant": "tonal"},
-                            "text": "仅限 Host 网络。采集离线时拒绝新 STRM 请求。先确认详情页显示在线，再切换反代。停用前先恢复原反代。",
+                            "text": "仅限 Host 网络，连接本机 5433 的 video 库，无需采集服务。查询异常时跳过该项，可能出现并播。停用前先恢复反代。",
                         },
                     ]
                 )
@@ -215,7 +216,7 @@ class STRMGuard(_PluginBase):
         status = self._error or "未启用"
         if guard and self.get_state():
             lease = guard.active()
-            status = "STRM 名额空闲"
+            status = "本地无占用，开播时核验" if guard.feed else "STRM 名额空闲"
             if lease:
                 state = "已暂停" if lease.paused else "占用中"
                 source = (
@@ -225,10 +226,9 @@ class STRMGuard(_PluginBase):
                 )
                 status = f"STRM {state} · {source} · 若无新上报，约 {max(0, int(lease.expires - time.monotonic()))} 秒后释放"
             if guard.feed:
-                if guard.feed.healthy():
-                    status += " · 绿联采集在线"
-                else:
-                    status = "绿联采集离线，新 STRM 播放受限 · " + status
+                status += f" · {guard.feed.status} · 查询异常 {guard.feed.errors} 次"
+            if guard.lookup_errors:
+                status += f" · 媒体路径查询异常放行 {guard.lookup_errors} 次"
             status += f" · 本次运行已拦截 {guard.blocked} 次请求"
         return [
             {
@@ -238,7 +238,7 @@ class STRMGuard(_PluginBase):
                     if self._error
                     else (
                         "warning"
-                        if guard and guard.feed and not guard.feed.healthy()
+                        if guard and guard.feed and "异常" in guard.feed.status
                         else "info"
                     ),
                     "variant": "tonal",

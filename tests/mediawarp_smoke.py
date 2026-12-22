@@ -2,9 +2,8 @@ import asyncio
 import socket
 import sys
 import tempfile
-import time
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -15,7 +14,8 @@ sys.modules["app.log"] = Mock()
 from strmguard import Guard
 
 
-async def run():
+@patch("strmguard.guard.last_ugos_play", return_value=0)
+async def run(db):
     def free_port():
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -27,6 +27,8 @@ async def run():
 
     async def emby(req):
         print(req.path)
+        if req.path.lower().endswith("/sessions"):
+            return web.json_response([])
         if req.path.endswith("/redirect_url"):
             probes.append(req.method)
             return web.Response(
@@ -90,7 +92,7 @@ HTTPStrm:
     client = TestClient(TestServer(guard.app))
     gateway = TestServer(guard.gateway, port=gateway_port)
     await gateway.start_server()
-    guard.feed.datagram_received(f"sg1 {int(time.time())} 0".encode(), ("127.0.0.1", 0))
+
     await client.start_server()
     try:
 
@@ -114,6 +116,10 @@ HTTPStrm:
         )
         assert r.status == 204
         assert await play(1, "b") == 302
+        assert guard.feed.errors == 0 and db.await_count == 3, (
+            guard.feed.status,
+            db.await_count,
+        )
         assert probes == ["HEAD", "HEAD"], probes
     finally:
         await gateway.close()
