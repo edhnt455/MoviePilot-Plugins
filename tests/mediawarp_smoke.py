@@ -1,7 +1,9 @@
 import asyncio
+import io
 import socket
 import sys
 import tempfile
+import wave
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -27,6 +29,23 @@ async def run(db):
 
     async def emby(req):
         print(req.path)
+        if req.path.lower().endswith("/playbackinfo"):
+            child = await asyncio.create_subprocess_exec(
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_streams",
+                endpoint,
+                stdout=asyncio.subprocess.DEVNULL,
+            )
+            assert await asyncio.wait_for(child.wait(), 8) == 0
+            return web.json_response({"MediaSources": []})
+        if req.path == "/mock-cdn":
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as audio:
+                audio.setparams((1, 2, 8000, 0, "NONE", ""))
+                audio.writeframes(bytes(16000))
+            return web.Response(body=buf.getvalue(), content_type="audio/wav")
         if req.path.lower().endswith("/sessions"):
             return web.json_response([])
         if req.path.endswith("/redirect_url"):
@@ -108,6 +127,12 @@ HTTPStrm:
             print(r.status, r.headers.get("Location"), (await r.read())[:65])
             return r.status
 
+        info = await client.post(
+            "/emby/Items/1/PlaybackInfo?isplayback=true&mediasourceid=mediasource_1&x-emby-token=a",
+            json={},
+        )
+        assert info.status == 200
+        assert guard.feed.probes == 1 and guard.active() is None, probes
         assert await play(1, "a") == 302
         assert await play(1, "b") == 429
         assert await play(2, "b") == 206
@@ -116,11 +141,11 @@ HTTPStrm:
         )
         assert r.status == 204
         assert await play(1, "b") == 302
-        assert guard.feed.errors == 0 and db.await_count == 3, (
+        assert guard.feed.errors == 0 and db.await_count == 4, (
             guard.feed.status,
             db.await_count,
         )
-        assert probes == ["HEAD", "HEAD"], probes
+        assert probes == ["GET", "HEAD", "HEAD"], probes
     finally:
         await gateway.close()
         await client.close()

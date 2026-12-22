@@ -25,6 +25,7 @@ VIDEO = "/Videos/1/stream?api_key=one"
 class SharedTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directs = 0
+        self.probe = None
         self.sessions = []
         self.checks = 0
         self.db = AsyncMock(return_value=0)
@@ -33,6 +34,10 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(reader.stop)
 
         async def upstream(req):
+            if req.path.endswith("/PlaybackInfo"):
+                if self.probe:
+                    await self.probe()
+                return web.json_response({})
             if req.path == "/emby/Sessions":
                 self.checks += 1
                 if self.sessions is None:
@@ -43,7 +48,13 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
                 return web.json_response(
                     {
                         "Items": [
-                            {"Id": id, "Path": "file.mkv" if id == "2" else "file.strm"}
+                            {
+                                "Id": id,
+                                "Path": "file.mkv" if id == "2" else "file.strm",
+                                "MediaSources": [
+                                    {"Id": "mediasource_" + id, "Path": DIRECT}
+                                ],
+                            }
                         ]
                     }
                 )
@@ -84,6 +95,85 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         )
         await r.read()
         return r.status
+
+    async def probe_request(self, url=DIRECT):
+        return (
+            await self.mp.get(
+                url, headers={"User-Agent": "Lavf/61.1.100"}, allow_redirects=False
+            )
+        ).status
+
+    async def playback_info(self):
+        response = await self.emby.post(
+            "/emby/Items/1/PlaybackInfo?isplayback=true&mediasourceid=mediasource_1&x-emby-token=one&x-emby-device-id=web",
+            json={},
+        )
+        self.assertEqual(response.status, 200)
+
+    async def test_probe_then_web_retries(self):
+        results = []
+
+        async def probe():
+            results.append(await self.probe_request())
+
+        self.probe = probe
+        await self.playback_info()
+        self.assertEqual(results, [302])
+        self.assertIsNone(self.guard.active())
+        self.sessions = [
+            {"DeviceId": "web", "NowPlayingItem": {"Path": "film.strm", "Id": "1"}}
+        ]
+        for i in range(220):
+            self.assertEqual(
+                await self.play(
+                    self.emby, VIDEO + f"&X-Emby-Device-Id=web&PlaySessionId={i}"
+                ),
+                302,
+            )
+        await self.playback_info()
+        self.assertEqual(results, [302, 302])
+        self.assertEqual(self.guard.feed.probes, 2)
+        self.assertEqual(self.guard.blocked, 0)
+        self.assertEqual(
+            await self.play(self.emby, "/Videos/1/stream?api_key=two"), 429
+        )
+        self.assertEqual(await self.probe_request(), 429)
+
+    async def test_regular_direct_during_playback_info(self):
+        async def regular():
+            await self.play(self.mp, DIRECT)
+
+        self.probe = regular
+        await self.playback_info()
+        self.assertEqual(await self.play(self.emby, VIDEO), 429)
+        self.assertEqual(self.guard.last_reason, "直链名额")
+        self.assertEqual(self.guard.feed.probes, 0)
+
+    async def test_probe_scope(self):
+        await self.playback_info()
+        self.assertEqual(await self.probe_request(), 302)
+        self.assertIsNotNone(self.guard.active())
+        self.guard.lease = None
+
+        async def unrelated():
+            await self.probe_request(DIRECT + "other")
+
+        self.probe = unrelated
+        await self.playback_info()
+        self.assertEqual(await self.play(self.emby, VIDEO), 429)
+
+    async def test_probe_respects_green(self):
+        self.db.return_value = self.now
+        results = []
+
+        async def probe():
+            results.append(await self.probe_request())
+
+        self.probe = probe
+        await self.playback_info()
+        self.assertEqual(results, [429])
+        self.assertEqual(self.guard.reasons["绿联近期记录"], 1)
+        self.assertEqual(self.directs, 0)
 
     async def test_race(self):
         result = await asyncio.gather(

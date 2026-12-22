@@ -68,6 +68,8 @@ class Shared:
         self.role = role
         self.pair = None
         self.pending = {}
+        self.playbacks = {}
+        self.probes = 0
         self.status = "等待首次 STRM 请求"
         self.errors = 0
 

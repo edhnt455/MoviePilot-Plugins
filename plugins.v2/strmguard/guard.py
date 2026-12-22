@@ -24,6 +24,7 @@ VIDEO = re.compile(
     r"/videos/(\d+)/(?:stream|original|master|main|index|live|hls1?|universal)(?:[./].*)?$"
 )
 DOWNLOAD = re.compile(r"/items/(\d+)/(?:download|file)$")
+PLAYBACK = re.compile(r"/items/(\d+)/playbackinfo")
 EVENT = re.compile(r"/sessions/playing(?:/(progress|stopped))?$")
 HOP = {
     "connection",
@@ -104,6 +105,13 @@ class Guard:
         self.timeout, self.pause = timeout, pause
         self.lease = None
         self.blocked = 0
+        self.reasons = {
+            "Emby 会话": 0,
+            "绿联近期记录": 0,
+            "Emby 名额": 0,
+            "直链名额": 0,
+        }
+        self.last_reason = ""
         self.lookup_errors = 0
         self.app = web.Application(client_max_size=32 * 1024**2)
         self.app.cleanup_ctx.append(self.client)
@@ -125,7 +133,13 @@ class Guard:
             return lease
         return None
 
-    def reject(self):
+    def reject(self, reason=None):
+        if reason is None:
+            reason = (
+                "直链名额" if self.lease and self.lease.owner == UGOS else "Emby 名额"
+            )
+        self.reasons[reason] += 1
+        self.last_reason = reason
         self.blocked += 1
         raise web.HTTPTooManyRequests(
             text="STRM in use",
@@ -226,7 +240,11 @@ class Guard:
             raise TypeError("Invalid session list")
         args = {k.lower(): v for k, v in req.query.items()}
         play_id = args.get("playsessionid")
-        device = args.get("deviceid") or req.headers.get("X-Emby-Device-Id")
+        device = (
+            args.get("deviceid")
+            or args.get("x-emby-device-id")
+            or req.headers.get("X-Emby-Device-Id")
+        )
         missing = set()
         invalid = False
         for row in rows:
@@ -283,16 +301,47 @@ class Guard:
             self.feed.status = "/".join(failed) + " 查询异常，已跳过异常项"
         else:
             self.feed.status = "最近一次双端查询成功"
-        if emby is True or (
-            isinstance(green, int) and green > 0 and time.time() - green < self.timeout
-        ):
-            self.reject()
+        if emby is True:
+            self.reject("Emby 会话")
+        if isinstance(green, int) and green > 0 and time.time() - green < self.timeout:
+            self.reject("绿联近期记录")
 
     async def handle_mp(self, req):
         try:
             return await self.proxy(req, mp=True)
         except (TimeoutError, ClientError, OSError):
             raise web.HTTPBadGateway(text="MoviePilot unreachable") from None
+
+    async def emby_probe(self, req, key):
+        # ffprobe runs inside Emby's PlaybackInfo handler. Never trust UA alone.
+        ua = req.headers.get("User-Agent", "")
+        if not key or req.method != "GET" or not re.match(r"(?i)^(lavf|ffprobe)/", ua):
+            return None
+        pending = self.feed.playbacks
+        candidates = [
+            (ticket, data)
+            for ticket, data in pending.items()
+            if data[2] > time.monotonic()
+        ]
+        if len(candidates) != 1:
+            return None
+        ticket, (source, owner, until, request) = candidates[0]
+        try:
+            _, target = await self.media(source)
+            matched = fingerprint(target, ua) == key
+        except (
+            ClientError,
+            TimeoutError,
+            OSError,
+            web.HTTPServiceUnavailable,
+            AttributeError,
+            TypeError,
+            ValueError,
+        ):
+            return None
+        if matched and ticket in pending and time.monotonic() < until:
+            return ticket, owner, until, request
+        return None
 
     async def admit_direct(self, req):
         key = fingerprint(req.raw_path, req.headers.get("User-Agent", ""))
@@ -323,7 +372,20 @@ class Guard:
             ):
                 self.feed.pair = None
                 return None
-        await self.check_platforms(req, UGOS)
+        probe = await self.emby_probe(req, key)
+        if probe:
+            ticket, owner, until, playback_req = probe
+            await self.check_platforms(playback_req, owner)
+            active = self.active()
+            if (
+                ticket in self.feed.playbacks
+                and time.monotonic() < until
+                and (not active or active.owner == owner)
+            ):
+                self.feed.probes += 1
+                return None
+        else:
+            await self.check_platforms(req, UGOS)
         # Another request can claim this slot while the two checks are running.
         if self.active():
             self.reject()
@@ -361,9 +423,26 @@ class Guard:
         held = None
         body = req.content if req.can_read_body else None
         ticket = None
+        playback_ticket = None
+        playback = PLAYBACK.fullmatch(path)
         if mp:
             if direct:
                 held = await self.admit_direct(req)
+        elif (
+            self.feed
+            and playback
+            and owner
+            and req.method in ("POST", "GET")
+            and query.get("isplayback", "").lower() in ("true", "1")
+        ):
+            source = query.get("mediasourceid", "").lower().removeprefix("mediasource_")
+            playback_ticket = object()
+            self.feed.playbacks[playback_ticket] = (
+                source if source.isdecimal() else playback[1],
+                owner,
+                time.monotonic() + 10,
+                req,
+            )
         elif match and req.method in ("GET", "POST"):
             source = query.get("mediasourceid", "").lower().removeprefix("mediasource_")
             if not source.isdecimal():
@@ -415,6 +494,8 @@ class Guard:
                     self.feed.pair = None
             raise
         finally:
+            if playback_ticket:
+                self.feed.playbacks.pop(playback_ticket, None)
             if ticket:
                 self.feed.pending.pop(ticket, None)
         async with upstream:

@@ -2,7 +2,7 @@
 
 两个独立的 Emby 账号共用一个 STRM 播放名额。先开始播放的登录会话可以拖动进度、切换集数和更换网络。另一个登录会话仍能播放本地 MKV、MP4 等文件。所有来源的 `.strm` 文件都受限制。
 
-**v1.2.0 可选跨平台模式** 让绿联原生影视中心和 Emby 共用名额，同公网 IP 也不豁免。升级默认保持关闭。启用前先阅读 [绿联 Host 网络接入与回滚](ugos/README.md)。新开播时并行核验 Emby 和绿联，无后台轮询，无需额外采集服务。首次接入需要配置数据库角色及反代，尚未在真实 TV 上验证。
+**v1.2.1 可选跨平台模式** 让绿联原生影视中心和 Emby 共用名额，同公网 IP 也不豁免。升级默认保持关闭。启用前先阅读 [绿联 Host 网络接入与回滚](ugos/README.md)。新开播时并行核验 Emby 和绿联，无后台轮询，无需额外采集服务。首次接入需要配置数据库角色及反代，尚未在真实 TV 上验证。
 
 ## 安装
 
@@ -42,6 +42,7 @@
 ```sh
 python -m pip install -r plugins.v2/strmguard/requirements.txt
 python -m unittest discover -s tests -v
+# 联调需在 PATH 中提供 ffprobe
 python tests/mediawarp_smoke.py /path/to/MediaWarp
 ```
 
