@@ -25,6 +25,7 @@ VIDEO = "/Videos/1/stream?api_key=one"
 class SharedTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directs = 0
+        self.lookups = 0
         self.probe = None
         self.sessions = []
         self.checks = 0
@@ -44,6 +45,7 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
                     return web.Response(status=503)
                 return web.json_response(self.sessions)
             if req.path == "/emby/Items":
+                self.lookups += 1
                 id = req.query["Ids"]
                 return web.json_response(
                     {
@@ -64,7 +66,10 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
                 self.directs += 1
                 if req.query.get("fail"):
                     return web.Response(status=404)
-            if req.path.startswith("/Videos/2"):
+            if (
+                req.path.startswith("/Videos/2")
+                or req.query.get("MediaSourceId") == "mediasource_2"
+            ):
                 return web.Response(status=206)
             if req.path.startswith("/Sessions"):
                 return web.Response(status=204)
@@ -126,7 +131,9 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         for i in range(220):
             self.assertEqual(
                 await self.play(
-                    self.emby, VIDEO + f"&X-Emby-Device-Id=web&PlaySessionId={i}"
+                    self.emby,
+                    VIDEO
+                    + f"&X-Emby-Device-Id=web&PlaySessionId=first&StartTimeTicks={i}",
                 ),
                 302,
             )
@@ -174,6 +181,81 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results, [429])
         self.assertEqual(self.guard.reasons["绿联近期记录"], 1)
         self.assertEqual(self.directs, 0)
+
+    async def test_two_browser_tabs(self):
+        first = VIDEO + "&PlaySessionId=first"
+        self.assertEqual(await self.play(self.emby, first), 302)
+        info = "/emby/Items/3/PlaybackInfo?isplayback=true&x-emby-token=one"
+        self.assertEqual((await self.emby.post(info, json={})).status, 429)
+        self.assertEqual(
+            (await self.emby.post(info.replace("/3/", "/2/"), json={})).status, 200
+        )
+        self.assertEqual(
+            await self.play(self.emby, VIDEO + "&PlaySessionId=second"), 429
+        )
+        await self.emby.post(
+            "/Sessions/Playing/Stopped?api_key=one",
+            json={"ItemId": 1, "PlaySessionId": "second"},
+        )
+        self.assertEqual(await self.play(self.emby, first), 302)
+        for i in range(25):
+            self.assertEqual(
+                await self.play(
+                    self.emby, f"/Videos/3/stream?api_key=one&PlaySessionId={i}"
+                ),
+                429,
+            )
+        self.assertLess(self.lookups, 8)
+        self.assertEqual(self.db.await_count, 1)
+        self.assertEqual(self.guard.active().session, "first")
+        self.assertEqual(
+            await self.play(self.emby, first + "&MediaSourceId=mediasource_3"), 429
+        )
+        self.assertEqual(
+            await self.play(self.emby, first + "&MediaSourceId=mediasource_2"), 206
+        )
+        await self.emby.post(
+            "/Sessions/Playing/Stopped?api_key=one",
+            json={"ItemId": 1, "PlaySessionId": "first"},
+        )
+        self.assertEqual(
+            await self.play(self.emby, "/Videos/3/stream?api_key=one"), 302
+        )
+
+    async def test_external_cooldown(self):
+        self.sessions = [
+            {"DeviceId": "web", "NowPlayingItem": {"Id": "3", "Path": "x.strm"}}
+        ]
+        with patch("strmguard.guard.time.time", return_value=self.now) as clock:
+            for i in range(25):
+                self.assertEqual(
+                    await self.play(
+                        self.emby, VIDEO + f"&DeviceId=web&PlaySessionId={i}"
+                    ),
+                    429,
+                )
+            self.assertEqual(
+                (self.lookups, self.checks, self.db.await_count), (1, 1, 1)
+            )
+            self.assertEqual(self.guard.cooldown_hits, 24)
+            self.sessions = []
+            clock.return_value += 3.1
+            self.assertEqual(await self.play(self.emby, VIDEO + "&DeviceId=web"), 302)
+
+    async def test_same_device_other_session(self):
+        self.sessions = [
+            {
+                "DeviceId": "web",
+                "NowPlayingItem": {"Id": "1", "Path": "x.strm"},
+                "PlayState": {"PlaySessionId": "old"},
+            }
+        ]
+        self.assertEqual(
+            await self.play(self.emby, VIDEO + "&DeviceId=web&PlaySessionId=new"), 429
+        )
+        self.assertEqual(
+            await self.play(self.emby, VIDEO + "&DeviceId=web&PlaySessionId=old"), 302
+        )
 
     async def test_race(self):
         result = await asyncio.gather(
@@ -233,8 +315,8 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.checks, 1)
         self.db.assert_awaited_once()
         self.assertEqual(await self.play(self.mp, DIRECT), 429)
-        self.assertEqual(self.checks, 2)
-        self.assertEqual(self.db.await_count, 2)
+        self.assertEqual(self.checks, 1)
+        self.assertEqual(self.db.await_count, 1)
 
     async def test_both_unavailable(self):
         self.sessions = None

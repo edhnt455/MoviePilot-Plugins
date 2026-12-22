@@ -61,7 +61,7 @@ async def run(db):
                         {
                             "Id": id,
                             "Path": "/cloud/film.strm"
-                            if id == "1"
+                            if id in ("1", "3")
                             else "/local/film.mkv",
                             "MediaSources": [
                                 {
@@ -134,6 +134,7 @@ HTTPStrm:
         assert info.status == 200
         assert guard.feed.probes == 1 and guard.active() is None, probes
         assert await play(1, "a") == 302
+        assert await play(3, "a") == 429
         assert await play(1, "b") == 429
         assert await play(2, "b") == 206
         r = await client.post(
@@ -141,7 +142,7 @@ HTTPStrm:
         )
         assert r.status == 204
         assert await play(1, "b") == 302
-        assert guard.feed.errors == 0 and db.await_count == 4, (
+        assert guard.feed.errors == 0 and db.await_count == 3, (
             guard.feed.status,
             db.await_count,
         )

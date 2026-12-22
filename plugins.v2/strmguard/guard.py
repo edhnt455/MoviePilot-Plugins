@@ -20,6 +20,12 @@ from yarl import URL
 
 from .shared import REDIRECT, UGOS, Shared, fingerprint, last_ugos_play, session_recent
 
+# aiohttp 3.12 used string keys for request-local state.
+request_key = getattr(web, "RequestKey", str)
+ITEM = request_key("item")
+RETRY_KEY = request_key("retry_key")
+CACHED = request_key("cached")
+
 VIDEO = re.compile(
     r"/videos/(\d+)/(?:stream|original|master|main|index|live|hls1?|universal)(?:[./].*)?$"
 )
@@ -70,6 +76,15 @@ class Lease:
     session: str
     expires: float
     paused: bool = False
+    source: str = ""
+
+    def matches(self, owner, item, session, source):
+        return (
+            self.owner == owner
+            and self.item == item
+            and self.source == source
+            and not (self.session and session and self.session != session)
+        )
 
 
 class Guard:
@@ -105,6 +120,8 @@ class Guard:
         self.timeout, self.pause = timeout, pause
         self.lease = None
         self.blocked = 0
+        self.cooldown_hits = 0
+        self.denied = {}
         self.reasons = {
             "Emby 会话": 0,
             "绿联近期记录": 0,
@@ -133,6 +150,27 @@ class Guard:
             return lease
         return None
 
+    def retry(self, req, key):
+        if self.lease and not self.active():
+            self.lease = None
+            self.denied.clear()
+        req[RETRY_KEY] = key
+        cached = self.denied.get(key)
+        if cached:
+            until, reason = cached
+            if 0 < until - time.time() <= 3:
+                self.cooldown_hits += 1
+                req[CACHED] = True
+                self.reject(reason)
+            self.denied.pop(key, None)
+
+    def remember(self, req):
+        key = req.get(RETRY_KEY)
+        if key and not req.get(CACHED):
+            if len(self.denied) >= 256:
+                self.denied.pop(next(iter(self.denied)))
+            self.denied[key] = (time.time() + 3, self.last_reason)
+
     def reject(self, reason=None):
         if reason is None:
             reason = (
@@ -143,19 +181,23 @@ class Guard:
         self.blocked += 1
         raise web.HTTPTooManyRequests(
             text="STRM in use",
-            headers={"Cache-Control": "no-store", "Retry-After": "10"},
+            headers={"Cache-Control": "no-store", "Retry-After": "3"},
         )
 
-    def reserve(self, owner, item, session):
+    def reserve(self, owner, item, session, source=""):
         # No await between checking and replacing a lease on this event loop.
         old = self.active()
         if not owner:
             raise web.HTTPUnauthorized(text="Missing Emby token")
-        if old and old.owner != owner:
+        if old and not old.matches(owner, item, session, source):
             self.reject()
         if old and old.item == item and not session:
             session = old.session
-        self.lease = Lease(owner, item, session, time.monotonic() + self.timeout)
+        if not old:
+            self.denied.clear()
+        self.lease = Lease(
+            owner, item, session, time.monotonic() + self.timeout, source=source
+        )
         return self.lease, old
 
     def report(self, owner, event, data):
@@ -170,6 +212,7 @@ class Guard:
         if session and lease.session and lease.session != session:
             return
         if event == "stopped":
+            self.denied.clear()
             self.lease = None
             return
         paused = str(data.get("ispaused", "false")).lower() == "true"
@@ -181,7 +224,24 @@ class Guard:
             session or lease.session,
             time.monotonic() + (self.pause if paused else self.timeout),
             paused,
+            lease.source,
         )
+
+    async def lookup_media(self, source):
+        try:
+            return await self.media(source)
+        except (
+            ClientError,
+            TimeoutError,
+            OSError,
+            web.HTTPServiceUnavailable,
+            AttributeError,
+            TypeError,
+            ValueError,
+        ):
+            # A path lookup failure must not take down local playback.
+            self.lookup_errors += 1
+            return False, ""
 
     async def media(self, source):
         # Query server-side paths. A client-facing stream.mp4 can be a STRM.
@@ -254,11 +314,19 @@ class Guard:
                     continue
                 state = row.get("PlayState") or {}
                 if owner != UGOS:
-                    if play_id and play_id == (
-                        state.get("PlaySessionId") or row.get("PlaySessionId")
+                    current = state.get("PlaySessionId") or row.get("PlaySessionId")
+                    same_item = not item.get("Id") or str(item["Id"]) == req.get(ITEM)
+                    if same_item and play_id and current:
+                        if play_id == current:
+                            continue
+                        # Do not cache a denial for a different session over the holder.
+                        req.pop(RETRY_KEY, None)
+                    elif (
+                        same_item
+                        and item.get("Id")
+                        and device
+                        and device == row.get("DeviceId")
                     ):
-                        continue
-                    if device and device == row.get("DeviceId"):
                         continue
                 source = str(
                     state.get("MediaSourceId") or item.get("Id") or ""
@@ -309,6 +377,9 @@ class Guard:
     async def handle_mp(self, req):
         try:
             return await self.proxy(req, mp=True)
+        except web.HTTPTooManyRequests:
+            self.remember(req)
+            raise
         except (TimeoutError, ClientError, OSError):
             raise web.HTTPBadGateway(text="MoviePilot unreachable") from None
 
@@ -340,7 +411,7 @@ class Guard:
         ):
             return None
         if matched and ticket in pending and time.monotonic() < until:
-            return ticket, owner, until, request
+            return ticket, owner, until, request, source
         return None
 
     async def admit_direct(self, req):
@@ -374,17 +445,25 @@ class Guard:
                 return None
         probe = await self.emby_probe(req, key)
         if probe:
-            ticket, owner, until, playback_req = probe
+            ticket, owner, until, playback_req, source = probe
+            if active and not active.matches(owner, playback_req[ITEM], "", source):
+                self.reject()
             await self.check_platforms(playback_req, owner)
             active = self.active()
             if (
                 ticket in self.feed.playbacks
                 and time.monotonic() < until
-                and (not active or active.owner == owner)
+                and (
+                    not active or active.matches(owner, playback_req[ITEM], "", source)
+                )
             ):
                 self.feed.probes += 1
                 return None
         else:
+            if self.active():
+                self.reject()
+            if key:
+                self.retry(req, (UGOS, key, peer))
             await self.check_platforms(req, UGOS)
         # Another request can claim this slot while the two checks are running.
         if self.active():
@@ -398,6 +477,9 @@ class Guard:
     async def handle(self, req):
         try:
             return await self.proxy(req)
+        except web.HTTPTooManyRequests:
+            self.remember(req)
+            raise
         except (TimeoutError, ClientError, OSError):
             raise web.HTTPBadGateway(text="MediaWarp unreachable") from None
 
@@ -429,45 +511,47 @@ class Guard:
             if direct:
                 held = await self.admit_direct(req)
         elif (
-            self.feed
-            and playback
-            and owner
-            and req.method in ("POST", "GET")
-            and query.get("isplayback", "").lower() in ("true", "1")
-        ):
-            source = query.get("mediasourceid", "").lower().removeprefix("mediasource_")
-            playback_ticket = object()
-            self.feed.playbacks[playback_ticket] = (
-                source if source.isdecimal() else playback[1],
-                owner,
-                time.monotonic() + 10,
-                req,
+            (playback or match)
+            and req.method in ("GET", "POST")
+            and (
+                match
+                or (owner and query.get("isplayback", "").lower() in ("true", "1"))
             )
-        elif match and req.method in ("GET", "POST"):
+        ):
+            item = (playback or match)[1]
+            req[ITEM] = item
             source = query.get("mediasourceid", "").lower().removeprefix("mediasource_")
             if not source.isdecimal():
-                source = match[1]
-            try:
-                strm, target = await self.media(source)
-            except (
-                ClientError,
-                TimeoutError,
-                OSError,
-                web.HTTPServiceUnavailable,
-                AttributeError,
-                TypeError,
-                ValueError,
-            ):
-                # A path lookup failure must not take down local playback.
-                strm, target = False, ""
-                self.lookup_errors += 1
-            if strm:
-                old = self.active()
-                if self.feed and not (
-                    old and old.owner == owner and old.item == match[1]
+                source = item
+            session = query.get("playsessionid", "")
+            active = self.active()
+            conflict = active and not active.matches(owner, item, session, source)
+            if not active or conflict:
+                self.retry(req, (owner, item, source))
+            strm, target = False, ""
+            if match or conflict:
+                strm, target = await self.lookup_media(source)
+            if playback:
+                current = self.active()
+                if (
+                    strm
+                    and current
+                    and not current.matches(owner, item, session, source)
                 ):
+                    self.reject()
+                if self.feed:
+                    playback_ticket = object()
+                    self.feed.playbacks[playback_ticket] = (
+                        source,
+                        owner,
+                        time.monotonic() + 10,
+                        req,
+                    )
+            elif strm:
+                old = self.active()
+                if self.feed and not old:
                     await self.check_platforms(req, owner)
-                held = self.reserve(owner, match[1], query.get("playsessionid", ""))
+                held = self.reserve(owner, item, session, source)
                 if self.feed:
                     key = fingerprint(target, req.headers.get("User-Agent", ""))
                     if key:

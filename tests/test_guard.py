@@ -106,9 +106,15 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_switch(self):
         await self.play("a")
-        await self.play("a", 2)
-        await self.event("a")
+        self.assertEqual((await self.play("a", 2)).status, 429)
+        await self.event("a", item=2)
         self.assertEqual((await self.play("b")).status, 429)
+        await self.event("a")
+        self.assertEqual((await self.play("a", 2)).status, 302)
+
+    async def test_two_tabs_race(self):
+        replies = await asyncio.gather(self.play("a"), self.play("a", 2))
+        self.assertEqual(sorted(r.status for r in replies), [302, 429])
 
     async def test_timeouts(self):
         await self.play("a")
