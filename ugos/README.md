@@ -1,3 +1,5 @@
+v1.3.0 可选[纯日志模式](LOGS.md)，免数据库。下文为保留的数据库方案。
+
 # v1.2.4 绿联影视中心与 Emby 共用名额
 
 适用于单实例 MoviePilot v2、Docker Host 网络、MediaWarp HTTPStrm 最终地址解析和 P115StrmHelper 生成的 HTTP STRM。新安装默认关闭跨平台模式。已开启 v1.1.0 跨平台功能的用户升级前请先核对数据库角色和回滚入口。

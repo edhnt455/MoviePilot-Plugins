@@ -89,6 +89,9 @@ class Lease:
         )
 
 
+LOG_STATUS = "http://127.0.0.1:19092/v1/status"
+
+
 class Guard:
     def __init__(
         self,
@@ -101,6 +104,7 @@ class Guard:
         role="strmguard_reader",
         ugos_timeout=20,
         fast_close=False,
+        log_mode=False,
     ):
         self.base = upstream.rstrip("/")
         parsed = urlsplit(self.base)
@@ -117,7 +121,8 @@ class Guard:
         if mp and ugos_timeout < 10:
             raise ValueError("绿联释放时间至少 10 秒")
         self.ugos_timeout = ugos_timeout
-        self.fast_close = bool(mp and fast_close)
+        self.log_mode = bool(mp and log_mode)
+        self.fast_close = bool(mp and (fast_close or log_mode))
         self.close_hits = 0
         self.close_status = "等待绿联播放记录"
         self.direct_start = None
@@ -213,6 +218,8 @@ class Guard:
             self.denied.clear()
         duration = self.ugos_timeout if owner == UGOS else self.timeout
         if owner == UGOS:
+            if self.log_mode:
+                duration = max(30, duration)
             self.direct_start = time.time()
         self.lease = Lease(
             owner, item, session, time.monotonic() + duration, source=source
@@ -371,7 +378,45 @@ class Guard:
             raise ValueError("Incomplete session")
         return False
 
+    async def log_status(self):
+        direct = self.active()
+        async with self.http.get(LOG_STATUS, allow_redirects=False) as response:
+            if response.status != 200 or not 0 < (response.content_length or 0) <= 512:
+                raise ValueError("Invalid log feed")
+            data = await response.json()
+        now = time.time()
+        at, busy, opened, closed = (data[k] for k in ("at", "busy", "opened", "closed"))
+        if (
+            data["version"] != 1
+            or type(busy) is not int
+            or not all(
+                type(x) in (int, float) and 0 <= x <= now + 3
+                for x in (at, busy, opened, closed)
+            )
+            or abs(now - at) > 3
+            or not (opened == closed == 0 or 0 < opened < closed <= at)
+        ):
+            raise ValueError("Invalid log timestamps")
+        self.close_status = "日志采集服务正常"
+        if (
+            direct
+            and direct.owner == UGOS
+            and direct is self.lease
+            and opened <= self.direct_start <= closed
+            and self.direct_start - opened <= 8
+            and (not busy or now - busy >= self.ugos_timeout)
+        ):
+            self.lease = None
+            self.feed.pair = None
+            self.denied.clear()
+            self.close_hits += 1
+            self.close_status = "已匹配日志关闭事件"
+        return busy
+
     async def green_status(self):
+        if self.log_mode:
+            self.close_status = "日志服务未确认"
+            return await self.log_status()
         if not self.fast_close:
             return await last_ugos_play(self.feed.role)
         active = self.active()

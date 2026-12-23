@@ -21,6 +21,7 @@ DEFAULTS = {
     "pause": "300",
     "shared": False,
     "fast_close": False,
+    "log_mode": False,
     "db_role": "strmguard_reader",
     "mp_port": "23000",
     "gateway_port": "19091",
@@ -31,7 +32,7 @@ class STRMGuard(_PluginBase):
     plugin_name = "STRM 单人播放"
     plugin_desc = "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "1.2.4"
+    plugin_version = "1.3.0"
     plugin_author = "edhnt455"
     author_url = "https://github.com/edhnt455"
     plugin_config_prefix = "strmguard_"
@@ -68,9 +69,10 @@ class STRMGuard(_PluginBase):
                 int(cfg["timeout"]),
                 int(cfg["pause"]),
                 mp=mp,
+                log_mode=cfg["log_mode"] is True,
                 fast_close=cfg["fast_close"] is True,
                 ugos_timeout=int(cfg["ugos_timeout"]) if mp else 20,
-                role=cfg["db_role"].strip() or DEFAULTS["db_role"],
+                role=(cfg["db_role"] or "").strip() or DEFAULTS["db_role"],
             )
         except (ValueError, TypeError, AttributeError):
             self._error = (
@@ -173,7 +175,7 @@ class STRMGuard(_PluginBase):
             (
                 "db_role",
                 "绿联数据库角色",
-                "填写已获授权的只读角色，需可查询播放历史视图。插件不会创建账号。",
+                "仅数据库模式使用，填写已获授权的只读角色，需可查询播放历史视图。插件不会创建账号。",
             ),
             (
                 "ugos_timeout",
@@ -201,9 +203,21 @@ class STRMGuard(_PluginBase):
                         {
                             "component": "VAlert",
                             "props": {"type": "warning", "variant": "tonal"},
-                            "text": "仅限 Host 网络，连接本机 5433 的 video 库，无需采集服务。查询异常时跳过该项，可能出现并播。停用前先恢复反代。",
+                            "text": "仅限 Host 网络，默认查询本机数据库。纯日志模式需先部署本机采集服务，启用后忽略数据库角色和快速释放开关。查询异常时跳过该项，可能出现并播。停用前先恢复反代。",
                         },
                     ]
+                )
+            if key == "db_role":
+                children.append(
+                    {
+                        "component": "VSwitch",
+                        "props": {
+                            "model": "log_mode",
+                            "label": "纯日志模式（实验性，需本机 19092 采集服务，含退出快速释放）",
+                            "color": "primary",
+                            "class": "mt-5",
+                        },
+                    }
                 )
             if key == "ugos_timeout":
                 children.append(
@@ -250,6 +264,8 @@ class STRMGuard(_PluginBase):
                 status += f" · {guard.feed.status} · 查询异常 {guard.feed.errors} 次"
                 status += f" · 绿联与直链释放时间 {guard.ugos_timeout} 秒"
                 status += f" · 已识别 Emby 探测 {guard.feed.probes} 次"
+            if guard.log_mode:
+                status += " · 纯日志模式，直链首次占位至少 30 秒"
             if guard.fast_close:
                 status += f" · 绿联快速释放核验成功 {guard.close_hits} 次 · {guard.close_status}"
             if guard.lookup_errors:

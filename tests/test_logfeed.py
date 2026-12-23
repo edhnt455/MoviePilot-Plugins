@@ -1,0 +1,91 @@
+import datetime
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from ugos.logfeed import Feed
+
+
+class FeedTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.v = self.root / "video_serv.slog"
+        self.t = self.root / "transcode_serv.slog"
+        self.v.touch()
+        self.t.touch()
+        self.now = int(time.time()) - 2
+        self.feed = Feed(self.root)
+        self.addCleanup(self.close)
+
+    def close(self):
+        for r in self.feed.readers:
+            if r.stream:
+                r.stream.close()
+
+    def video(self, body, offset=0):
+        date = datetime.datetime.fromtimestamp(self.now + offset)
+        with self.v.open("a") as f:
+            print(
+                "video_serv INFO",
+                date,
+                json.dumps({"body": body, "request_id": "r"}),
+                file=f,
+            )
+
+    def path(self, path, key):
+        self.video({"paths": [path]}, -50)
+        self.video(
+            {"PathPermissionResult": {"first": {"path": {"path_hash": key}}}}, -50
+        )
+
+    def beat(self, key, offset=0):
+        self.video(
+            {
+                "recently_played": {
+                    "current_play_time": 42,
+                    "recently_played_file_path": {"path_hash": key},
+                }
+            },
+            offset,
+        )
+
+    def test_rotation_partial_restart(self):
+        self.path("/private.strm", "x")
+        self.path("/movie.mkv", "y")
+        self.beat("y")
+        self.beat("unknown")
+        self.assertEqual(self.feed.snapshot()["busy"], 0)
+        self.v.rename(str(self.v) + ".1")
+        self.beat("x")
+        self.v.write_bytes(self.v.read_bytes().rstrip())
+        self.assertEqual(self.feed.snapshot()["busy"], 0)
+        with self.v.open("a") as f:
+            f.write("\n")
+        self.assertEqual(self.feed.snapshot()["busy"], self.now)
+        self.close()
+        self.feed = Feed(self.root)
+        self.assertEqual(self.feed.snapshot()["busy"], self.now)
+
+    def test_confirm_and_other_stream(self):
+        self.path("/private.strm", "x")
+        self.beat("x")
+        task = "a" * 32
+        self.t.write_text(
+            f"warpGetInfoV2 call warpGetInfo start for </private.strm>, timestamp:{self.now - 40}123, taskID:{task}, srcType:2\nwarpCloseV2 timestamp:{self.now}123, taskId:{task}, srcType:2\n"
+        )
+        self.assertEqual(self.feed.snapshot()["busy"], self.now)
+        self.t.rename(str(self.t) + ".1")
+        self.t.write_text(f"TranscodeDestroy end taskId:{task}, cost:1(ms)\n")
+        status = self.feed.snapshot()
+        self.assertEqual(status["busy"], 0)
+        self.assertEqual(int(status["closed"]), self.now)
+        self.assertNotIn("private", json.dumps(status))
+        self.path("/second.STRM", "y")
+        self.beat("y", -4)
+        self.assertEqual(self.feed.snapshot()["busy"], self.now - 4)
+        self.beat("x", 1)
+        self.assertEqual(self.feed.snapshot()["busy"], self.now + 1)

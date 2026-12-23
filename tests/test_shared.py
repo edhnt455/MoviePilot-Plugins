@@ -148,6 +148,53 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status, 200)
 
+    async def test_log_mode(self):
+        from threading import Thread
+
+        from ugos.logfeed import Handler, Server
+
+        self.guard.log_mode = self.guard.fast_close = True
+        server = Server(("127.0.0.1", 0), Handler)
+        server.feed = Mock()
+        state = {
+            "version": 1,
+            "at": time.time(),
+            "busy": self.now,
+            "opened": 0,
+            "closed": 0,
+        }
+        server.feed.snapshot.return_value = state
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addAsyncCleanup(asyncio.to_thread, server.shutdown)
+        with patch(
+            "strmguard.guard.LOG_STATUS",
+            f"http://127.0.0.1:{server.server_port}/v1/status",
+        ):
+            self.assertEqual(await self.play(self.emby, VIDEO), 429)
+            self.assertEqual(
+                await self.play(self.emby, "/Videos/2/stream?api_key=one"), 206
+            )
+            state["busy"] -= 25
+            self.guard.denied.clear()
+            self.assertEqual(await self.play(self.mp, DIRECT), 302)
+            self.assertGreater(self.guard.active().expires - time.monotonic(), 29)
+            state.update(opened=time.time() - 9, closed=time.time() - 2, at=time.time())
+            self.assertEqual(await self.play(self.emby, VIDEO), 429)
+            self.guard.denied.clear()
+            state.update(opened=time.time() - 2, closed=time.time(), at=time.time())
+            self.assertEqual(await self.play(self.emby, VIDEO), 302)
+            self.assertEqual(self.guard.close_hits, 1)
+            self.db.assert_not_awaited()
+
+    async def test_log_failure_no_db_fallback(self):
+        self.guard.log_mode = self.guard.fast_close = True
+        with patch("strmguard.guard.LOG_STATUS", str(self.up.make_url("/"))):
+            self.assertEqual(await self.play(self.emby, VIDEO), 302)
+            self.assertEqual(self.guard.feed.errors, 1)
+            self.db.assert_not_awaited()
+
     async def test_probe_then_web_retries(self):
         results = []
 
