@@ -18,7 +18,7 @@ from aiohttp import (
 from multidict import CIMultiDict
 from yarl import URL
 
-from . import close_event
+from . import close_event, logfeed
 from .shared import REDIRECT, UGOS, Shared, fingerprint, last_ugos_play, session_recent
 
 # aiohttp 3.12 used string keys for request-local state.
@@ -122,6 +122,7 @@ class Guard:
             raise ValueError("绿联释放时间至少 10 秒")
         self.ugos_timeout = ugos_timeout
         self.log_mode = bool(mp and log_mode)
+        self.logs = logfeed.Feed() if self.log_mode and logfeed.ROOT.is_dir() else None
         self.fast_close = bool(mp and (fast_close or log_mode))
         self.close_hits = 0
         self.close_status = "等待绿联播放记录"
@@ -158,7 +159,11 @@ class Guard:
             skip_auto_headers={"Accept-Encoding", "User-Agent", "Content-Type"},
         ) as session:
             self.http = session
-            yield
+            try:
+                yield
+            finally:
+                if self.logs:
+                    await asyncio.to_thread(self.logs.close)
 
     def active(self):
         lease = self.lease
@@ -380,10 +385,17 @@ class Guard:
 
     async def log_status(self):
         direct = self.active()
-        async with self.http.get(LOG_STATUS, allow_redirects=False) as response:
-            if response.status != 200 or not 0 < (response.content_length or 0) <= 512:
-                raise ValueError("Invalid log feed")
-            data = await response.json()
+        if self.logs:
+            data = await asyncio.to_thread(self.logs.snapshot)
+        else:
+            # Existing v1.3 installations can migrate their mount after upgrading.
+            async with self.http.get(LOG_STATUS, allow_redirects=False) as response:
+                if (
+                    response.status != 200
+                    or not 0 < (response.content_length or 0) <= 512
+                ):
+                    raise ValueError("Invalid log feed")
+                data = await response.json()
         now = time.time()
         at, busy, opened, closed = (data[k] for k in ("at", "busy", "opened", "closed"))
         if (
@@ -397,7 +409,7 @@ class Guard:
             or not (opened == closed == 0 or 0 < opened < closed <= at)
         ):
             raise ValueError("Invalid log timestamps")
-        self.close_status = "日志采集服务正常"
+        self.close_status = "内置日志读取正常" if self.logs else "旧版采集服务正常"
         if (
             direct
             and direct.owner == UGOS
@@ -415,7 +427,7 @@ class Guard:
 
     async def green_status(self):
         if self.log_mode:
-            self.close_status = "日志服务未确认"
+            self.close_status = "日志读取未确认"
             return await self.log_status()
         if not self.fast_close:
             return await last_ugos_play(self.feed.role)

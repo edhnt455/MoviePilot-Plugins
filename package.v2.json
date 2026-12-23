@@ -3,11 +3,12 @@
     "name": "STRM 单人播放",
     "description": "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。",
     "labels": "媒体服务器",
-    "version": "1.3.0",
+    "version": "1.4.0",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png",
     "author": "edhnt455",
     "level": 1,
     "history": {
+      "v1.4.0": "纯日志模式支持插件内直接读取绿联日志、跟随轮转，修复退出上报跨秒导致延迟释放。未挂载目录时兼容 v1.3 服务。",
       "v1.3.0": "可选纯日志模式，通过本机采集服务按需核验绿联进度和退出，无需数据库。默认关闭。",
       "v1.2.4": "可选绿联退出快速释放，按需核对转码日志和播放记录。默认关闭，需只读挂载日志，无法确认时沿用超时。",
       "v1.2.3": "绿联播放记录和直链占位独立计时，默认 20 秒，可单独配置。Emby 超时设置保持不变。",

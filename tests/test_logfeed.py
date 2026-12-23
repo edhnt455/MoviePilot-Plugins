@@ -1,11 +1,15 @@
 import datetime
 import json
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from ugos.logfeed import Feed
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[1] / "plugins.v2" / "strmguard")
+)
+from logfeed import Feed
 
 
 class FeedTest(unittest.TestCase):
@@ -69,6 +73,24 @@ class FeedTest(unittest.TestCase):
         self.close()
         self.feed = Feed(self.root)
         self.assertEqual(self.feed.snapshot()["busy"], self.now)
+
+    def test_cross_second(self):
+        self.path("/sample.strm", "x")
+        self.beat("x", -1)
+        task = "a" * 32
+
+        def event(start, end):
+            return f"warpGetInfoV2 call warpGetInfo start for </sample.strm>, timestamp:{start}789, taskID:{task}, srcType:2\nwarpCloseV2 timestamp:{end}013, taskId:{task}, srcType:2\nTranscodeDestroy end taskId:{task}, cost:1(ms)\n"
+
+        self.t.write_text(event(self.now - 20, self.now))
+        self.assertEqual(self.feed.snapshot()["busy"], 0)
+        self.beat("x", -2)
+        self.assertEqual(self.feed.snapshot()["busy"], 0)
+        self.beat("x", -3)
+        self.assertEqual(self.feed.snapshot()["busy"], self.now - 3)
+        self.beat("x", 1)
+        self.assertEqual(self.feed.snapshot()["busy"], self.now + 1)
+        self.feed.close()
 
     def test_confirm_and_other_stream(self):
         self.path("/private.strm", "x")

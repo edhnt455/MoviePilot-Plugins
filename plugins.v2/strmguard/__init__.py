@@ -32,7 +32,7 @@ class STRMGuard(_PluginBase):
     plugin_name = "STRM 单人播放"
     plugin_desc = "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.4.0"
     plugin_author = "edhnt455"
     author_url = "https://github.com/edhnt455"
     plugin_config_prefix = "strmguard_"
@@ -203,7 +203,7 @@ class STRMGuard(_PluginBase):
                         {
                             "component": "VAlert",
                             "props": {"type": "warning", "variant": "tonal"},
-                            "text": "仅限 Host 网络，默认查询本机数据库。纯日志模式需先部署本机采集服务，启用后忽略数据库角色和快速释放开关。查询异常时跳过该项，可能出现并播。停用前先恢复反代。",
+                            "text": "仅限 Host 网络，默认查询本机数据库。纯日志模式需只读挂载绿联日志目录到 /run/strmguard/logs，启用后忽略数据库角色和快速释放开关。查询异常时跳过该项，可能出现并播。停用前先恢复反代。",
                         },
                     ]
                 )
@@ -213,7 +213,7 @@ class STRMGuard(_PluginBase):
                         "component": "VSwitch",
                         "props": {
                             "model": "log_mode",
-                            "label": "纯日志模式（实验性，需本机 19092 采集服务，含退出快速释放）",
+                            "label": "纯日志模式（优先内置读取，未挂载目录时兼容旧版服务）",
                             "color": "primary",
                             "class": "mt-5",
                         },
@@ -266,6 +266,7 @@ class STRMGuard(_PluginBase):
                 status += f" · 已识别 Emby 探测 {guard.feed.probes} 次"
             if guard.log_mode:
                 status += " · 纯日志模式，直链首次占位至少 30 秒"
+                status += " · 内置日志读取" if guard.logs else " · 旧版服务 19092"
             if guard.fast_close:
                 status += f" · 绿联快速释放核验成功 {guard.close_hits} 次 · {guard.close_status}"
             if guard.lookup_errors:

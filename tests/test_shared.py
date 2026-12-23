@@ -148,6 +148,25 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status, 200)
 
+    async def test_builtin_log_mode(self):
+        from strmguard.logfeed import Feed
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "video_serv.slog").touch()
+            (root / "transcode_serv.slog").touch()
+            with patch("strmguard.guard.logfeed.ROOT", root):
+                cfg = Guard(self.guard.base, "key", mp=self.guard.base, log_mode=True)
+            self.assertIsInstance(cfg.logs, Feed)
+            self.guard.log_mode = self.guard.fast_close = True
+            self.guard.logs = Feed(root)
+            with patch("strmguard.guard.LOG_STATUS", "invalid"):
+                self.assertEqual(await self.play(self.mp, DIRECT), 302)
+                self.assertEqual(self.guard.feed.errors, 0)
+                self.assertEqual(self.guard.close_status, "内置日志读取正常")
+                self.db.assert_not_awaited()
+            self.guard.logs.close()
+
     async def test_log_mode(self):
         from threading import Thread
 
