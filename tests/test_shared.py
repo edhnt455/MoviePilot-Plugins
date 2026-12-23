@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -17,42 +17,10 @@ sys.path.insert(0, str(ROOT / "plugins.v2"))
 sys.modules.setdefault("app.plugins", Mock(_PluginBase=object))
 sys.modules.setdefault("app.log", Mock())
 from strmguard import Guard, STRMGuard
-from strmguard.shared import last_ugos_play
+from strmguard.logfeed import Feed
 
 DIRECT = "/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=test"
 VIDEO = "/Videos/1/stream?api_key=one"
-
-
-def events(stamp):
-    task = "a" * 32
-    return (
-        f"warpGetInfoV2 call warpGetInfo start for </test.strm>, timestamp:{stamp - 6}100, taskID:{task}, srcType:2\n"
-        f"warpCloseV2 timestamp:{stamp}123, taskId:{task}, srcType:2\n"
-        f"TranscodeDestroy end taskId:{task}, cost:4(ms)\n"
-    ).encode()
-
-
-class EventTest(unittest.TestCase):
-    def test_match_only_completed_task(self):
-        from strmguard.close_event import matches
-
-        stamp = 1797944992
-        log = events(stamp)
-        start, close, done = log.splitlines(keepends=True)
-        for content, valid in [
-            (log, True),
-            (start + close, False),
-            (start + done, False),
-            (log + start, False),
-            (start + close.replace(b"a" * 32, b"b" * 32) + done, False),
-            (start + done + close, False),
-            (log.replace(b"/test", b"/other"), False),
-        ]:
-            self.assertEqual(
-                matches(content, b"/test.strm", stamp, stamp - 4, stamp + 1), valid
-            )
-        self.assertFalse(matches(log, b"/test.strm", stamp + 1, None, stamp + 2))
-        self.assertFalse(matches(log, b"/test.strm", stamp, stamp + 1, stamp + 2))
 
 
 class SharedTest(unittest.IsolatedAsyncioTestCase):
@@ -62,9 +30,14 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.probe = None
         self.sessions = []
         self.checks = 0
-        self.db = AsyncMock(return_value=0)
-        reader = patch("strmguard.guard.last_ugos_play", self.db)
-        reader.start()
+        self.read = Mock(return_value=0)
+
+        def snapshot(admitted=None):
+            return {"busy": self.read(), "opened": 0, "closed": 0}
+
+        reader = patch("strmguard.logfeed.Feed.snapshot", side_effect=snapshot)
+        self.reader = reader
+        self.snapshot = reader.start()
         self.addCleanup(reader.stop)
 
         async def upstream(req):
@@ -148,71 +121,74 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status, 200)
 
-    async def test_builtin_log_mode(self):
-        from strmguard.logfeed import Feed
-
+    async def test_paused_direct_then_confirmed_exit(self):
+        # Use actual incremental readers and both HTTP proxies, including cooldown.
+        self.reader.stop()
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            (root / "video_serv.slog").touch()
-            (root / "transcode_serv.slog").touch()
-            with patch("strmguard.guard.logfeed.ROOT", root):
-                cfg = Guard(self.guard.base, "key", mp=self.guard.base, log_mode=True)
-            self.assertIsInstance(cfg.logs, Feed)
-            self.guard.log_mode = self.guard.fast_close = True
+            video = root / "video_serv.slog"
+            tasklog = root / "transcode_serv.slog"
+            video.touch()
+            tasklog.touch()
             self.guard.logs = Feed(root)
-            with patch("strmguard.guard.LOG_STATUS", "invalid"):
-                self.assertEqual(await self.play(self.mp, DIRECT), 302)
-                self.assertEqual(self.guard.feed.errors, 0)
-                self.assertEqual(self.guard.close_status, "内置日志读取正常")
-                self.db.assert_not_awaited()
-            self.guard.logs.close()
-
-    async def test_log_mode(self):
-        from threading import Thread
-
-        from ugos.logfeed import Handler, Server
-
-        self.guard.log_mode = self.guard.fast_close = True
-        server = Server(("127.0.0.1", 0), Handler)
-        server.feed = Mock()
-        state = {
-            "version": 1,
-            "at": time.time(),
-            "busy": self.now,
-            "opened": 0,
-            "closed": 0,
-        }
-        server.feed.snapshot.return_value = state
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.server_close)
-        self.addAsyncCleanup(asyncio.to_thread, server.shutdown)
-        with patch(
-            "strmguard.guard.LOG_STATUS",
-            f"http://127.0.0.1:{server.server_port}/v1/status",
-        ):
-            self.assertEqual(await self.play(self.emby, VIDEO), 429)
-            self.assertEqual(
-                await self.play(self.emby, "/Videos/2/stream?api_key=one"), 206
+            task = "d" * 32
+            start = self.now - 905
+            tasklog.write_text(
+                f"warpGetInfoV2 call warpGetInfo start for </paused.strm>, timestamp:{start}000, taskID:{task}, srcType:2\n"
             )
-            state["busy"] -= 25
-            self.guard.denied.clear()
             self.assertEqual(await self.play(self.mp, DIRECT), 302)
-            self.assertGreater(self.guard.active().expires - time.monotonic(), 29)
-            state.update(opened=time.time() - 9, closed=time.time() - 2, at=time.time())
+            self.guard.direct_start = start + 1
+            self.guard.lease.expires -= 904
+            self.guard.logs.beats["/paused.strm"] = (start + 5,)
             self.assertEqual(await self.play(self.emby, VIDEO), 429)
-            self.guard.denied.clear()
-            state.update(opened=time.time() - 2, closed=time.time(), at=time.time())
-            self.assertEqual(await self.play(self.emby, VIDEO), 302)
+            self.assertEqual(await self.play(self.emby, "/Videos/2/stream"), 206)
+            with tasklog.open("a") as f:
+                f.write(
+                    f"warpCloseV2 timestamp:{self.now - 1}000, taskId:{task}, srcType:2\nTranscodeDestroy end taskId:{task}, cost:1(ms)\n"
+                )
+            with patch("time.time", return_value=self.now + 3):
+                self.assertEqual(await self.play(self.emby, VIDEO), 302)
             self.assertEqual(self.guard.close_hits, 1)
-            self.db.assert_not_awaited()
 
-    async def test_log_failure_no_db_fallback(self):
-        self.guard.log_mode = self.guard.fast_close = True
-        with patch("strmguard.guard.LOG_STATUS", str(self.up.make_url("/"))):
-            self.assertEqual(await self.play(self.emby, VIDEO), 302)
-            self.assertEqual(self.guard.feed.errors, 1)
-            self.db.assert_not_awaited()
+    async def test_builtin_log_mode(self):
+        self.assertIsInstance(self.guard.logs, Feed)
+        self.read.return_value = self.now
+        self.assertEqual(await self.play(self.emby, VIDEO), 429)
+        self.assertEqual(
+            await self.play(self.emby, "/Videos/2/stream?api_key=one"), 206
+        )
+        self.read.return_value = self.now - 3601
+        self.guard.denied.clear()
+        self.assertEqual(await self.play(self.mp, DIRECT), 302)
+        self.snapshot.side_effect = None
+        self.snapshot.return_value = {
+            "busy": 0,
+            "opened": time.time() - 9,
+            "closed": time.time() - 2,
+        }
+        self.assertEqual(await self.play(self.emby, VIDEO), 429)
+        self.guard.denied.clear()
+        self.snapshot.return_value = {
+            "busy": 0,
+            "opened": time.time() - 2,
+            "closed": time.time(),
+        }
+        await self.playback_info()
+        self.assertIsNone(self.guard.active())
+        self.assertEqual(await self.play(self.emby, VIDEO), 302)
+        self.assertEqual(self.guard.close_hits, 1)
+
+    async def test_manual_release_ignores_only_old_progress(self):
+        self.guard.released_at = self.now - 1
+        self.read.return_value = self.now - 2
+        self.assertEqual(await self.guard.green_status(), 0)
+        self.read.return_value = self.now
+        self.assertEqual(await self.play(self.emby, VIDEO), 429)
+
+    async def test_manual_release_still_checks_emby(self):
+        self.guard.released_at = self.now
+        self.sessions = [{"NowPlayingItem": {"Path": "movie.strm"}}]
+        self.assertEqual(await self.play(self.mp, DIRECT), 429)
 
     async def test_probe_then_web_retries(self):
         results = []
@@ -269,7 +245,7 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.play(self.emby, VIDEO), 429)
 
     async def test_probe_respects_green(self):
-        self.db.return_value = self.now
+        self.read.return_value = self.now
         results = []
 
         async def probe():
@@ -305,7 +281,7 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
                 429,
             )
         self.assertLess(self.lookups, 8)
-        self.assertEqual(self.db.await_count, 1)
+        self.assertEqual(self.read.call_count, 1)
         self.assertEqual(self.guard.active().session, "first")
         self.assertEqual(
             await self.play(self.emby, first + "&MediaSourceId=mediasource_3"), 429
@@ -334,7 +310,7 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
                     429,
                 )
             self.assertEqual(
-                (self.lookups, self.checks, self.db.await_count), (1, 1, 1)
+                (self.lookups, self.checks, self.read.call_count), (1, 1, 1)
             )
             self.assertEqual(self.guard.cooldown_hits, 24)
             self.sessions = []
@@ -356,61 +332,12 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
             await self.play(self.emby, VIDEO + "&DeviceId=web&PlaySessionId=old"), 302
         )
 
-    async def test_confirmed_close(self):
-        self.guard.fast_close = True
-        self.db.return_value = (0, None)
+    async def test_close_error_keeps_direct(self):
         self.assertEqual(await self.play(self.mp, DIRECT), 302)
-        self.guard.direct_start = self.now - 4
-        self.db.return_value = (self.now - 1, "/test.strm")
-        with tempfile.TemporaryDirectory() as folder:
-            log = Path(folder) / "test.log"
-            with patch("strmguard.close_event.LOG", str(log)):
-                log.write_bytes(events(self.now - 1))
-                self.assertEqual(await self.play(self.emby, VIDEO), 302)
-                self.assertEqual(self.guard.close_hits, 1)
-                self.assertEqual(await self.play(self.mp, DIRECT), 429)
-
-    async def test_close_fallback(self):
-        self.guard.fast_close = True
-        self.db.return_value = (self.now - 1, "/test.strm")
-        with patch("strmguard.close_event.confirmed", side_effect=PermissionError):
-            self.assertEqual(await self.play(self.emby, VIDEO), 429)
-            self.assertIn("日志不可用", self.guard.close_status)
-        self.db.return_value = (self.now - 1, None)
-        self.assertEqual(await self.play(self.emby, VIDEO + "other"), 429)
-        self.assertEqual(self.guard.close_hits, 0)
-
-    async def test_close_after_local_expiry(self):
-        self.guard.fast_close = True
-        self.db.return_value = (self.now - 1, "/test.strm")
-        with patch("strmguard.close_event.confirmed", return_value=True):
-            self.assertEqual(await self.play(self.mp, DIRECT), 302)
-            self.assertEqual(self.guard.close_hits, 1)
-
-    async def test_close_rechecks_before_playback_info(self):
-        self.guard.fast_close = True
-        self.db.return_value = (0, None)
-        self.assertEqual(await self.play(self.mp, DIRECT), 302)
-        self.db.return_value = (self.now - 1, "/test.strm")
-        with patch("strmguard.close_event.confirmed", return_value=True):
-            await self.playback_info()
-            self.assertIsNone(self.guard.active())
-            self.assertEqual(await self.play(self.emby, VIDEO), 302)
-
-    async def test_close_db_error_keeps_direct(self):
-        self.guard.fast_close = True
-        self.db.return_value = (0, None)
-        self.assertEqual(await self.play(self.mp, DIRECT), 302)
-        self.db.side_effect = TimeoutError
+        self.read.side_effect = TimeoutError
         self.assertEqual(await self.play(self.emby, VIDEO), 429)
         self.assertIsNotNone(self.guard.active())
         self.assertEqual(self.guard.feed.errors, 1)
-
-    async def test_close_disabled(self):
-        self.db.return_value = self.now - 1
-        with patch("strmguard.close_event.confirmed") as reader:
-            self.assertEqual(await self.play(self.emby, VIDEO), 429)
-            reader.assert_not_called()
 
     async def test_race(self):
         result = await asyncio.gather(
@@ -426,20 +353,20 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.play(self.mp, DIRECT), 429)
         self.assertEqual(self.directs, 1)
         self.guard.lease.expires = 0
-        self.db.return_value = self.now - 5
+        self.read.return_value = self.now - 5
         self.assertEqual(await self.play(self.emby, VIDEO), 429)
-        with patch("time.time", return_value=self.now + 121):
+        with patch("time.time", return_value=self.now + 3601):
             self.assertEqual(await self.play(self.emby, VIDEO), 302)
 
-    async def test_short_green_handoff(self):
+    async def test_hour_green_handoff(self):
         self.assertEqual(await self.play(self.mp, DIRECT), 302)
         self.assertAlmostEqual(
-            self.guard.active().expires - time.monotonic(), 20, delta=1
+            self.guard.active().expires - time.monotonic(), 3600, delta=1
         )
         self.assertEqual(await self.play(self.emby, VIDEO), 429)
         self.guard.lease.expires = 0
-        self.db.return_value = self.now
-        with patch("time.time", return_value=self.now + 19) as clock:
+        self.read.return_value = self.now
+        with patch("time.time", return_value=self.now + 3599) as clock:
             self.assertEqual(await self.play(self.emby, VIDEO), 429)
             self.assertEqual(self.guard.last_reason, "绿联近期记录")
             clock.return_value += 1
@@ -450,22 +377,12 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_green_still_playing(self):
         with patch("time.time", return_value=self.now) as clock:
-            for elapsed in (0, 25, 55, 130):
+            for elapsed in (0, 25, 55, 130, 3599, 4000):
                 clock.return_value = self.now + elapsed
-                self.db.return_value = clock.return_value - 5
+                self.read.return_value = clock.return_value - 5
                 self.assertEqual(await self.play(self.emby, VIDEO), 429)
-            clock.return_value += 30
+            clock.return_value += 3600
             self.assertEqual(await self.play(self.emby, VIDEO), 302)
-
-    async def test_custom_green_timeout(self):
-        self.guard.ugos_timeout = 45
-        self.db.return_value = self.now - 30
-        self.assertEqual(await self.play(self.emby, VIDEO), 429)
-        with patch("time.time", return_value=self.now + 16):
-            self.assertEqual(await self.play(self.mp, DIRECT), 302)
-        self.assertAlmostEqual(
-            self.guard.active().expires - time.monotonic(), 45, delta=1
-        )
 
     async def test_emby_first(self):
         self.assertEqual(await self.play(self.emby, VIDEO), 302)
@@ -500,18 +417,18 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.play(self.emby, "/Videos/2/stream"), 206)
         self.assertEqual(await self.play(self.mp, "/"), 200)
         self.assertEqual(self.checks, 0)
-        self.db.assert_not_awaited()
+        self.read.assert_not_called()
         self.assertEqual(await self.play(self.emby, VIDEO), 302)
         self.assertEqual(await self.play(self.emby, VIDEO), 302)
         self.assertEqual(self.checks, 1)
-        self.db.assert_awaited_once()
+        self.read.assert_called_once()
         self.assertEqual(await self.play(self.mp, DIRECT), 429)
         self.assertEqual(self.checks, 1)
-        self.assertEqual(self.db.await_count, 1)
+        self.assertEqual(self.read.call_count, 1)
 
     async def test_both_unavailable(self):
         self.sessions = None
-        self.db.side_effect = TimeoutError
+        self.read.side_effect = TimeoutError
         self.assertEqual(await self.play(self.mp, DIRECT), 302)
         self.assertEqual(self.guard.feed.errors, 1)
         self.assertEqual(await self.play(self.emby, VIDEO), 429)
@@ -521,13 +438,13 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.play(self.emby, VIDEO), 302)
         self.assertIn("Emby", self.guard.feed.status)
 
-    async def test_db_fault_allows(self):
-        self.db.side_effect = ConnectionRefusedError
+    async def test_log_fault_allows(self):
+        self.read.side_effect = ConnectionRefusedError
         self.assertEqual(await self.play(self.mp, DIRECT), 302)
         self.assertIn("绿联", self.guard.feed.status)
 
-    async def test_emby_active_despite_db_error(self):
-        self.db.side_effect = OSError
+    async def test_emby_active_despite_log_error(self):
+        self.read.side_effect = OSError
         self.sessions = [
             {},
             {"NowPlayingItem": {"Path": "film.mkv", "Id": "2"}},
@@ -536,7 +453,7 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.play(self.mp, DIRECT), 429)
 
     async def test_green_active_despite_emby_error(self):
-        self.db.return_value = self.now - 5
+        self.read.return_value = self.now - 5
         self.sessions = None
         self.assertEqual(await self.play(self.emby, VIDEO), 429)
 
@@ -563,26 +480,24 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.play(self.emby, VIDEO + "&PlaySessionId=same"), 302)
 
     async def test_existing_activity_on_restart(self):
-        self.db.return_value = self.now
+        self.read.return_value = self.now
         self.assertEqual(await self.play(self.emby, VIDEO), 429)
         self.assertEqual(await self.play(self.mp, DIRECT), 429)
 
 
 class ServiceTest(unittest.TestCase):
     def test_green_configuration(self):
-        args = ("http://127.0.0.1:9000", "test")
-        mp = "http://127.0.0.1:23000"
-        with self.assertRaises(ValueError):
-            Guard(*args, mp=mp, ugos_timeout=9)
-        guard = Guard(*args, timeout=90, pause=240, mp=mp, ugos_timeout=10)
-        self.assertEqual(
-            (guard.timeout, guard.pause, guard.ugos_timeout), (90, 240, 10)
-        )
+        plugin = STRMGuard()
+        fields, defaults = plugin.get_form()
+        for key in ("ugos_timeout", "db_role", "fast_close", "log_mode"):
+            self.assertNotIn(key, defaults)
+            self.assertNotIn(key, str(fields))
+        self.assertFalse(defaults["unlock_once"])
 
     def test_gateway_startup(self):
         plugin = STRMGuard()
         self.assertFalse(plugin.get_form()[1]["shared"])
-        self.assertFalse(plugin.get_form()[1]["fast_close"])
+        plugin.update_config = Mock()
         with socket.socket() as a, socket.socket() as b:
             a.bind(("127.0.0.1", 0))
             b.bind(("127.0.0.1", 0))
@@ -592,6 +507,10 @@ class ServiceTest(unittest.TestCase):
                 {
                     "enabled": True,
                     "shared": True,
+                    "ugos_timeout": "20",
+                    "log_mode": False,
+                    "fast_close": False,
+                    "unlock_once": True,
                     "port": p,
                     "gateway_port": q,
                     "upstream": "http://127.0.0.1:9000",
@@ -600,8 +519,15 @@ class ServiceTest(unittest.TestCase):
             )
             self.assertTrue(plugin.get_state())
             self.assertIn("等待首次", plugin.get_page()[0]["text"])
-            self.assertIn("绿联与直链释放时间 20 秒", plugin.get_page()[0]["text"])
-            self.assertEqual(plugin.get_form()[1]["ugos_timeout"], "20")
+            self.assertIn("绿联失联保留 1 小时", plugin.get_page()[0]["text"])
+            saved = plugin.update_config.call_args.args[0]
+            self.assertFalse(saved["unlock_once"])
+            self.assertNotIn("ugos_timeout", saved)
+            self.assertIsInstance(plugin._guard.logs, Feed)
+            self.assertGreater(saved["released_at"], 0)
+            plugin.init_plugin(saved)
+            plugin.update_config.assert_called_once()
+            self.assertEqual(plugin._guard.released_at, saved["released_at"])
             self.assertEqual(
                 json.loads((ROOT / "package.v2.json").read_text())["STRMGuard"][
                     "version"
@@ -610,23 +536,3 @@ class ServiceTest(unittest.TestCase):
             )
         finally:
             plugin.stop_service()
-
-
-class ReaderTest(unittest.IsolatedAsyncioTestCase):
-    async def test_reader(self):
-        conn = AsyncMock()
-        conn.fetchval.return_value = 0
-        driver = Mock(connect=AsyncMock(return_value=conn))
-        with patch.dict(sys.modules, {"asyncpg": driver}):
-            self.assertEqual(await last_ugos_play("reader"), 0)
-            args = driver.connect.call_args.kwargs
-            self.assertEqual(
-                args["server_settings"]["default_transaction_read_only"], "on"
-            )
-            self.assertEqual(args["user"], "reader")
-            self.assertIn("ILIKE '%.strm'", conn.fetchval.call_args.args[0])
-            conn.close.assert_awaited_once()
-            conn.fetchval.return_value = 9999999999999
-            with self.assertRaises(ValueError):
-                await last_ugos_play("reader")
-            self.assertEqual(conn.close.await_count, 2)

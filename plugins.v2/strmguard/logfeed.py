@@ -58,12 +58,15 @@ class Reader:
 
 
 class Feed:
-    def __init__(self, root=ROOT):
+    def __init__(self, root=None):
+        root = root or ROOT
         self.lock = threading.Lock()
         self.requests = {}
         self.paths = {}
         self.beats = {}
         self.tasks = {}
+        self.completed = {}
+        self.attempts = {}
         self.readers = [
             Reader(root / "video_serv.slog", self.video),
             Reader(root / "transcode_serv.slog", self.transcode),
@@ -104,7 +107,14 @@ class Feed:
 
     def transcode(self, line):
         if m := OPEN.search(line):
-            self.tasks[m[3]] = (int(m[2]) / 1000, m[1], 0, False)
+            start = int(m[2]) / 1000
+            attempt = start
+            old = self.tasks.get(m[3])
+            # Retried info requests can reuse a task ID before the final close.
+            if old and not old[2] and old[1] == m[1] and 0 <= start - old[0] < 60:
+                start = old[0]
+            self.attempts[(m[3], attempt)] = (attempt, start)
+            self.tasks[m[3]] = (start, m[1], 0, False)
         elif m := CLOSE.search(line):
             if m[2] in self.tasks:
                 start, path, _, _ = self.tasks[m[2]]
@@ -114,6 +124,7 @@ class Feed:
             start, path, end, _ = self.tasks[m[1]]
             if end:
                 self.tasks[m[1]] = (start, path, end, True)
+                self.completed[(m[1], start)] = self.tasks[m[1]]
 
     def close(self):
         with self.lock:
@@ -122,12 +133,12 @@ class Feed:
                     reader.stream.close()
                     reader.stream = None
 
-    def snapshot(self):
+    def snapshot(self, admitted=None):
         # Timed-out to_thread calls can still be draining a rotated file.
         with self.lock:
-            return self._snapshot()
+            return self._snapshot(admitted)
 
-    def _snapshot(self):
+    def _snapshot(self, admitted):
         for reader in self.readers:
             reader.update()
         now = time.time()
@@ -135,23 +146,28 @@ class Feed:
             (self.requests, 60),
             (self.paths, 86400),
             (self.tasks, 86400),
+            (self.completed, 86400),
+            (self.attempts, 86400),
             (self.beats, 86400),
         ]:
             for key, row in list(mapping.items()):
                 if not now - age <= row[0] <= now + 3:
                     del mapping[key]
-        busy = closed = opened = 0
+        busy = opened = closed = 0
+        # An open alone may be a probe or a rejected direct request. Only a
+        # successful local admission or an actual progress report can hold a slot.
+        tasks = list(self.completed.values()) + [
+            row for row in self.tasks.values() if not row[3]
+        ]
         for path, (stamp,) in self.beats.items():
-            matches = [
-                row for row in self.tasks.values() if row[1] == path and row[0] <= now
-            ]
+            matches = [row for row in tasks if row[1] == path and int(row[0]) <= stamp]
             if matches:
                 start, _, end, done = max(matches)
+                # A paused client can exit without sending another heartbeat.
                 if (
                     done
                     and end <= now
-                    # Progress uses whole seconds. Never discard a later heartbeat.
-                    and int(start) <= stamp <= int(end) <= stamp + 2
+                    and stamp <= int(end)
                     and not any(
                         not other[3] and start - 30 <= other[0] <= end
                         for other in matches
@@ -161,10 +177,19 @@ class Feed:
                         opened, closed = start, end
                     continue
             busy = max(busy, stamp)
-        return {
-            "version": 1,
-            "at": now,
-            "busy": busy,
-            "opened": opened,
-            "closed": closed,
-        }
+        if admitted:
+            candidates = {}
+            for (task, attempt), (_, start) in self.attempts.items():
+                if not 0 <= admitted - attempt <= 8:
+                    continue
+                row = self.completed.get((task, start)) or self.tasks.get(task)
+                if not row or row[0] != start or not row[1].lower().endswith(".strm"):
+                    continue
+                if not row[2] or row[2] >= admitted:
+                    candidates[task, start] = (attempt, row)
+            opened = closed = 0
+            if len(candidates) == 1:
+                attempt, (_, _, end, done) = next(iter(candidates.values()))
+                if done and end <= now:
+                    opened, closed = attempt, end
+        return {"busy": busy, "opened": opened, "closed": closed}

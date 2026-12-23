@@ -87,10 +87,47 @@ class FeedTest(unittest.TestCase):
         self.beat("x", -2)
         self.assertEqual(self.feed.snapshot()["busy"], 0)
         self.beat("x", -3)
-        self.assertEqual(self.feed.snapshot()["busy"], self.now - 3)
+        self.assertEqual(self.feed.snapshot()["busy"], 0)
         self.beat("x", 1)
         self.assertEqual(self.feed.snapshot()["busy"], self.now + 1)
         self.feed.close()
+
+    def test_long_pause_exit_and_reopen(self):
+        self.path("/sample.strm", "x")
+        self.beat("x", -900)
+        task = "x" * 32
+        start = f"warpGetInfoV2 call warpGetInfo start for </sample.strm>, timestamp:{self.now - 1000}000, taskID:{task}, srcType:2\n"
+        end = f"warpCloseV2 timestamp:{self.now}100, taskId:{task}, srcType:2\nTranscodeDestroy end taskId:{task}, cost:4(ms)\n"
+        self.t.write_text(start)
+        self.assertEqual(self.feed.snapshot()["busy"], self.now - 900)
+        with self.t.open("a") as f:
+            f.write(end)
+        data = self.feed.snapshot(self.now - 999)
+        self.assertEqual(data["busy"], 0)
+        self.assertEqual(int(data["closed"]), self.now)
+        with self.t.open("a") as f:
+            f.write(start.replace(str(self.now - 1000), str(self.now + 1)))
+        self.assertEqual(self.feed.snapshot(self.now + 1)["closed"], 0)
+        self.assertEqual(self.feed.snapshot()["busy"], 0)
+
+    def test_repeated_info_same_task_and_no_heartbeat(self):
+        task = "c" * 32
+        lines = [
+            f"warpGetInfoV2 call warpGetInfo start for </sample.strm>, timestamp:{self.now - d}000, taskID:{task}, srcType:2\n"
+            for d in (40, 25, 10)
+        ]
+        self.t.write_text("".join(lines))
+        self.assertEqual(self.feed.snapshot()["busy"], 0)
+        self.assertEqual(self.feed.snapshot(self.now - 9)["closed"], 0)
+        with self.t.open("a") as f:
+            f.write(
+                f"warpCloseV2 timestamp:{self.now}100, taskId:{task}, srcType:2\nTranscodeDestroy end taskId:{task}, cost:4(ms)\n"
+            )
+        for delay in (39, 24, 9):
+            self.assertEqual(
+                int(self.feed.snapshot(self.now - delay)["closed"]), self.now
+            )
+        self.assertEqual(self.feed.snapshot(self.now + 1)["closed"], 0)
 
     def test_confirm_and_other_stream(self):
         self.path("/private.strm", "x")

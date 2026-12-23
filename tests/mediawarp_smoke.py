@@ -16,8 +16,8 @@ sys.modules["app.log"] = Mock()
 from strmguard import Guard
 
 
-@patch("strmguard.guard.last_ugos_play", return_value=0)
-async def run(db):
+@patch("strmguard.guard.Guard.green_status", return_value=0)
+async def run(logs):
     def free_port():
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -142,9 +142,9 @@ HTTPStrm:
         )
         assert r.status == 204
         assert await play(1, "b") == 302
-        assert guard.feed.errors == 0 and db.await_count == 3, (
+        assert guard.feed.errors == 0 and logs.await_count == 3, (
             guard.feed.status,
-            db.await_count,
+            logs.await_count,
         )
         assert probes == ["GET", "HEAD", "HEAD"], probes
     finally:

@@ -17,12 +17,10 @@ DEFAULTS = {
     "upstream": "",
     "key": "",
     "timeout": "120",
-    "ugos_timeout": "20",
     "pause": "300",
     "shared": False,
-    "fast_close": False,
-    "log_mode": False,
-    "db_role": "strmguard_reader",
+    "unlock_once": False,
+    "released_at": 0,
     "mp_port": "23000",
     "gateway_port": "19091",
 }
@@ -32,7 +30,7 @@ class STRMGuard(_PluginBase):
     plugin_name = "STRM 单人播放"
     plugin_desc = "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.5.0"
     plugin_author = "edhnt455"
     author_url = "https://github.com/edhnt455"
     plugin_config_prefix = "strmguard_"
@@ -44,7 +42,12 @@ class STRMGuard(_PluginBase):
     def init_plugin(self, config=None):
         self.stop_service()
         self._error = ""
-        cfg = {**DEFAULTS, **(config or {})}
+        saved = config or {}
+        cfg = {key: saved.get(key, default) for key, default in DEFAULTS.items()}
+        stamp = saved.get("released_at", 0)
+        released_at = (
+            stamp if type(stamp) in (float, int) and 0 <= stamp <= time.time() else 0
+        )
         if not cfg["enabled"]:
             return
         try:
@@ -69,10 +72,7 @@ class STRMGuard(_PluginBase):
                 int(cfg["timeout"]),
                 int(cfg["pause"]),
                 mp=mp,
-                log_mode=cfg["log_mode"] is True,
-                fast_close=cfg["fast_close"] is True,
-                ugos_timeout=int(cfg["ugos_timeout"]) if mp else 20,
-                role=(cfg["db_role"] or "").strip() or DEFAULTS["db_role"],
+                released_at=released_at,
             )
         except (ValueError, TypeError, AttributeError):
             self._error = (
@@ -80,6 +80,13 @@ class STRMGuard(_PluginBase):
             )
             logger.error(self._error)
             return
+        if cfg["unlock_once"] is True:
+            cfg["unlock_once"] = False
+            released_at = time.time()
+            if self.update_config({**cfg, "released_at": released_at}) is False:
+                logger.error("手动解锁标记保存失败，请检查插件配置")
+                released_at = guard.released_at
+            guard.released_at = released_at
         ready = threading.Event()
         self._stop = threading.Event()
         self._guard = guard
@@ -173,16 +180,6 @@ class STRMGuard(_PluginBase):
                 "仅跨平台模式使用，填写宿主机上的 HTTP 端口",
             ),
             (
-                "db_role",
-                "绿联数据库角色",
-                "仅数据库模式使用，填写已获授权的只读角色，需可查询播放历史视图。插件不会创建账号。",
-            ),
-            (
-                "ugos_timeout",
-                "绿联与直链释放时间（秒）",
-                "默认 20 秒，至少 10 秒。按最后一次绿联记录或直链占位计时，电视端上报较慢时请调大。",
-            ),
-            (
                 "gateway_port",
                 "MoviePilot 代理端口",
                 "仅跨平台模式使用，供原 MoviePilot 域名反代转发",
@@ -195,7 +192,7 @@ class STRMGuard(_PluginBase):
                             "component": "VSwitch",
                             "props": {
                                 "model": "shared",
-                                "label": "绿联与 Emby 共用名额（按需查询）",
+                                "label": "绿联与 Emby 共用名额",
                                 "color": "primary",
                                 "class": "mt-5",
                             },
@@ -203,33 +200,9 @@ class STRMGuard(_PluginBase):
                         {
                             "component": "VAlert",
                             "props": {"type": "warning", "variant": "tonal"},
-                            "text": "仅限 Host 网络，默认查询本机数据库。纯日志模式需只读挂载绿联日志目录到 /run/strmguard/logs，启用后忽略数据库角色和快速释放开关。查询异常时跳过该项，可能出现并播。停用前先恢复反代。",
+                            "text": "仅限 Host 网络，需只读挂载 /var/ugreen/log 到 /run/strmguard/logs。绿联确认退出时释放，暂停或异常断开最多保留 1 小时。查询异常时跳过该项，可能出现并播。停用前先恢复反代。",
                         },
                     ]
-                )
-            if key == "db_role":
-                children.append(
-                    {
-                        "component": "VSwitch",
-                        "props": {
-                            "model": "log_mode",
-                            "label": "纯日志模式（优先内置读取，未挂载目录时兼容旧版服务）",
-                            "color": "primary",
-                            "class": "mt-5",
-                        },
-                    }
-                )
-            if key == "ugos_timeout":
-                children.append(
-                    {
-                        "component": "VSwitch",
-                        "props": {
-                            "model": "fast_close",
-                            "label": "绿联退出快速释放（实验性，需只读挂载转码日志）",
-                            "color": "primary",
-                            "class": "mt-5",
-                        },
-                    }
                 )
             children.append(
                 {
@@ -244,6 +217,18 @@ class STRMGuard(_PluginBase):
                     },
                 }
             )
+        children.append(
+            {
+                "component": "VCheckbox",
+                "props": {
+                    "model": "unlock_once",
+                    "label": "手动解除占用（勾选后保存，仅执行一次）",
+                    "color": "warning",
+                    "hint": "请先确认双方均已停止。清除本地占位和旧绿联记录的影响，Emby 活跃会话和新上报仍会拦截。",
+                    "persistent-hint": True,
+                },
+            }
+        )
         return [{"component": "VForm", "content": children}], DEFAULTS.copy()
 
     def get_page(self):
@@ -262,13 +247,12 @@ class STRMGuard(_PluginBase):
                 status = f"STRM {state} · {source} · 若无新上报，约 {max(0, int(lease.expires - time.monotonic()))} 秒后释放"
             if guard.feed:
                 status += f" · {guard.feed.status} · 查询异常 {guard.feed.errors} 次"
-                status += f" · 绿联与直链释放时间 {guard.ugos_timeout} 秒"
-                status += f" · 已识别 Emby 探测 {guard.feed.probes} 次"
-            if guard.log_mode:
-                status += " · 纯日志模式，直链首次占位至少 30 秒"
-                status += " · 内置日志读取" if guard.logs else " · 旧版服务 19092"
-            if guard.fast_close:
+                status += f" · 内置日志读取，绿联失联保留 1 小时 · 已识别 Emby 探测 {guard.feed.probes} 次"
                 status += f" · 绿联快速释放核验成功 {guard.close_hits} 次 · {guard.close_status}"
+            if guard.released_at:
+                status += " · 最近手动解锁 " + time.strftime(
+                    "%m-%d %H:%M:%S", time.localtime(guard.released_at)
+                )
             if guard.lookup_errors:
                 status += f" · 媒体路径查询异常放行 {guard.lookup_errors} 次"
             status += f" · 本次运行已拦截 {guard.blocked} 次请求"

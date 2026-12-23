@@ -18,8 +18,8 @@ from aiohttp import (
 from multidict import CIMultiDict
 from yarl import URL
 
-from . import close_event, logfeed
-from .shared import REDIRECT, UGOS, Shared, fingerprint, last_ugos_play, session_recent
+from . import logfeed
+from .shared import REDIRECT, UGOS, Shared, fingerprint, session_recent
 
 # aiohttp 3.12 used string keys for request-local state.
 request_key = getattr(web, "RequestKey", str)
@@ -89,7 +89,7 @@ class Lease:
         )
 
 
-LOG_STATUS = "http://127.0.0.1:19092/v1/status"
+HOLD = 3600
 
 
 class Guard:
@@ -101,10 +101,7 @@ class Guard:
         pause=300,
         *,
         mp=None,
-        role="strmguard_reader",
-        ugos_timeout=20,
-        fast_close=False,
-        log_mode=False,
+        released_at=0,
     ):
         self.base = upstream.rstrip("/")
         parsed = urlsplit(self.base)
@@ -118,17 +115,13 @@ class Guard:
             raise ValueError("MediaWarp 地址无效")
         if not api_key or timeout < 10 or pause < 10:
             raise ValueError("请填写 Emby API Key，超时至少 10 秒")
-        if mp and ugos_timeout < 10:
-            raise ValueError("绿联释放时间至少 10 秒")
-        self.ugos_timeout = ugos_timeout
-        self.log_mode = bool(mp and log_mode)
-        self.logs = logfeed.Feed() if self.log_mode and logfeed.ROOT.is_dir() else None
-        self.fast_close = bool(mp and (fast_close or log_mode))
+        self.released_at = released_at
+        self.logs = logfeed.Feed() if mp else None
         self.close_hits = 0
         self.close_status = "等待绿联播放记录"
         self.direct_start = None
         self.mp = mp
-        self.feed = Shared(role) if mp else None
+        self.feed = Shared() if mp else None
         self.gateway = None
         if mp:
             self.gateway = web.Application(client_max_size=32 * 1024**2)
@@ -190,7 +183,7 @@ class Guard:
         if key and not req.get(CACHED):
             if len(self.denied) >= 256:
                 self.denied.pop(next(iter(self.denied)))
-            fast = self.fast_close and self.last_reason in ("直链名额", "绿联近期记录")
+            fast = self.last_reason in ("直链名额", "绿联近期记录")
             until = time.time() + (1 if fast else 3)
             self.denied[key] = (
                 min(until, req.get(GREEN_UNTIL, until)),
@@ -221,10 +214,8 @@ class Guard:
             session = old.session
         if not old:
             self.denied.clear()
-        duration = self.ugos_timeout if owner == UGOS else self.timeout
+        duration = HOLD if owner == UGOS else self.timeout
         if owner == UGOS:
-            if self.log_mode:
-                duration = max(30, duration)
             self.direct_start = time.time()
         self.lease = Lease(
             owner, item, session, time.monotonic() + duration, source=source
@@ -383,87 +374,36 @@ class Guard:
             raise ValueError("Incomplete session")
         return False
 
-    async def log_status(self):
+    async def green_status(self):
         direct = self.active()
-        if self.logs:
-            data = await asyncio.to_thread(self.logs.snapshot)
-        else:
-            # Existing v1.3 installations can migrate their mount after upgrading.
-            async with self.http.get(LOG_STATUS, allow_redirects=False) as response:
-                if (
-                    response.status != 200
-                    or not 0 < (response.content_length or 0) <= 512
-                ):
-                    raise ValueError("Invalid log feed")
-                data = await response.json()
-        now = time.time()
-        at, busy, opened, closed = (data[k] for k in ("at", "busy", "opened", "closed"))
+        admitted = self.direct_start if direct and direct.owner == UGOS else None
+        self.close_status = "日志读取未确认"
+        data = await asyncio.to_thread(self.logs.snapshot, admitted)
+        self.close_status = "内置日志读取正常"
+        busy = data["busy"]
+        if busy <= self.released_at:
+            busy = 0
         if (
-            data["version"] != 1
-            or type(busy) is not int
-            or not all(
-                type(x) in (int, float) and 0 <= x <= now + 3
-                for x in (at, busy, opened, closed)
-            )
-            or abs(now - at) > 3
-            or not (opened == closed == 0 or 0 < opened < closed <= at)
-        ):
-            raise ValueError("Invalid log timestamps")
-        self.close_status = "内置日志读取正常" if self.logs else "旧版采集服务正常"
-        if (
-            direct
-            and direct.owner == UGOS
+            admitted
             and direct is self.lease
-            and opened <= self.direct_start <= closed
-            and self.direct_start - opened <= 8
-            and (not busy or now - busy >= self.ugos_timeout)
+            and data["opened"] <= admitted <= data["closed"]
+            and admitted - data["opened"] <= 8
+            and time.time() - busy >= HOLD
         ):
             self.lease = None
             self.feed.pair = None
             self.denied.clear()
             self.close_hits += 1
             self.close_status = "已匹配日志关闭事件"
+        elif busy and time.time() - busy < HOLD:
+            self.close_status = (
+                f"绿联最近上报 {max(0, int(time.time() - busy))} 秒前（核验时）"
+            )
         return busy
 
-    async def green_status(self):
-        if self.log_mode:
-            self.close_status = "日志读取未确认"
-            return await self.log_status()
-        if not self.fast_close:
-            return await last_ugos_play(self.feed.role)
-        active = self.active()
-        direct = active if active and active.owner == UGOS else None
-        started = self.direct_start if direct else None
-        stamp, path = await last_ugos_play(
-            self.feed.role, int(time.time()) - self.ugos_timeout
-        )
-        if not path or not stamp or time.time() - stamp >= self.ugos_timeout:
-            return stamp
-        try:
-            closed = await asyncio.wait_for(
-                asyncio.to_thread(
-                    close_event.confirmed, path, stamp, started, time.time()
-                ),
-                0.5,
-            )
-        except (OSError, ValueError, TimeoutError):
-            self.close_status = "日志不可用，按超时释放"
-            return stamp
-        if not closed:
-            self.close_status = "未匹配关闭事件，按超时释放"
-            return stamp
-        if direct:
-            if self.lease is not direct:
-                return stamp
-            self.lease = None
-            self.feed.pair = None
-            self.denied.clear()
-        self.close_hits += 1
-        self.close_status = "已匹配关闭事件"
-        return 0
-
-    def can_recheck(self, lease):
-        return self.fast_close and lease and lease.owner == UGOS
+    @staticmethod
+    def can_recheck(lease):
+        return lease and lease.owner == UGOS
 
     async def check_platforms(self, req, owner):
         # Keep independent results: a failed lookup never erases a positive one.
@@ -485,7 +425,7 @@ class Guard:
         if emby is True:
             self.reject("Emby 会话")
         if isinstance(green, int) and green > 0:
-            until = green + self.ugos_timeout
+            until = green + HOLD
             if time.time() < until:
                 req[GREEN_UNTIL] = until
                 self.reject("绿联近期记录")
