@@ -5,14 +5,16 @@ import sys
 import tempfile
 import wave
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "plugins.v2"))
-sys.modules["app.plugins"] = Mock(_PluginBase=object)
-sys.modules["app.log"] = Mock()
+if __package__:
+    from .host import MANIFEST as _manifest
+else:
+    from host import MANIFEST as _manifest
+
 from strmguard import Guard
 
 

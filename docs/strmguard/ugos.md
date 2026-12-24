@@ -1,6 +1,6 @@
 # 绿联影视中心与 Emby 共用名额
 
-v1.5.0 适用单实例 MoviePilot、Host 网络、MediaWarp 和 P115StrmHelper 直链。每次申请名额时并行核验绿联和 Emby，空闲时不轮询。无需绿联数据库账号、独立采集服务或额外的状态端口。
+插件 2.0.0（V3）与 1.5.0（V2）适用单实例 MoviePilot、Host 网络、MediaWarp 和 P115StrmHelper 直链。每次申请名额时并行核验绿联和 Emby，空闲时不轮询。无需绿联数据库账号、独立采集服务或额外的状态端口。
 
 ## 升级与接入
 

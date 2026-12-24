@@ -1,0 +1,5 @@
+[project]
+name = "moviepilot-plugin-strmguard"
+dynamic = ["version"]
+requires-python = ">=3.14"
+dependencies = ["aiohttp>=3.12,<4"]

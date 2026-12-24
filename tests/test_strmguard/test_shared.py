@@ -1,7 +1,6 @@
 import asyncio
 import json
 import socket
-import sys
 import tempfile
 import time
 import unittest
@@ -11,11 +10,11 @@ from unittest.mock import Mock, patch
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "plugins.v2"))
+if __package__:
+    from .host import MANIFEST
+else:
+    from host import MANIFEST
 
-sys.modules.setdefault("app.plugins", Mock(_PluginBase=object))
-sys.modules.setdefault("app.log", Mock())
 from strmguard import Guard, STRMGuard
 from strmguard.logfeed import Feed
 
@@ -529,7 +528,7 @@ class ServiceTest(unittest.TestCase):
             plugin.update_config.assert_called_once()
             self.assertEqual(plugin._guard.released_at, saved["released_at"])
             self.assertEqual(
-                json.loads((ROOT / "package.v2.json").read_text())["STRMGuard"][
+                json.loads(MANIFEST.read_text())["STRMGuard"][
                     "version"
                 ],
                 plugin.plugin_version,

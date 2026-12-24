@@ -1,19 +1,17 @@
 import asyncio
 import json
 import socket
-import sys
 import time
 import unittest
-from pathlib import Path
-from unittest.mock import Mock
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "plugins.v2"))
-sys.modules["app.plugins"] = Mock(_PluginBase=object)
-sys.modules["app.log"] = Mock()
+if __package__:
+    from .host import MANIFEST
+else:
+    from host import MANIFEST
+
 from strmguard import Guard, STRMGuard
 
 
@@ -154,8 +152,17 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
 
 
 class InstallTest(unittest.TestCase):
+    def test_market_versions(self):
+        v2, v3 = [
+            json.loads((MANIFEST.parent / f"package.{generation}.json").read_text())["STRMGuard"]
+            for generation in ("v2", "v3")
+        ]
+        self.assertIs(v2["v3"], False)
+        self.assertEqual(v3["system_version"], ">=3.0.0,<4")
+        self.assertEqual(next(iter(v3["history"])), "v" + v3["version"])
+
     def test_plugin(self):
-        meta = json.loads((ROOT / "package.v2.json").read_text())[STRMGuard.__name__]
+        meta = json.loads(MANIFEST.read_text())[STRMGuard.__name__]
         self.assertEqual(meta["version"], STRMGuard.plugin_version)
         plugin = STRMGuard()
         with socket.socket() as sock:
