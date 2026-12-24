@@ -152,14 +152,10 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
 
 
 class InstallTest(unittest.TestCase):
-    def test_market_versions(self):
-        v2, v3 = [
-            json.loads((MANIFEST.parent / f"package.{generation}.json").read_text())["STRMGuard"]
-            for generation in ("v2", "v3")
-        ]
-        self.assertIs(v2["v3"], False)
-        self.assertEqual(v3["system_version"], ">=3.0.0,<4")
-        self.assertEqual(next(iter(v3["history"])), "v" + v3["version"])
+    def test_market_manifest(self):
+        meta = json.loads(MANIFEST.read_text())["STRMGuard"]
+        self.assertEqual(meta["system_version"], ">=3.0.0,<4")
+        self.assertEqual(next(iter(meta["history"])), "v" + meta["version"])
 
     def test_plugin(self):
         meta = json.loads(MANIFEST.read_text())[STRMGuard.__name__]

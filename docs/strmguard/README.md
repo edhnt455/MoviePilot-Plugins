@@ -1,14 +1,14 @@
-# STRM 单人播放 · MoviePilot V3 / V2
+# STRM 单人播放 · MoviePilot V3
 
 两个独立的 Emby 账号共用一个 STRM 播放名额。同一浏览器的两个标签页也共用一个名额。播放中可以拖动进度和更换网络，换片或切集请先停止原播放。另一个登录会话仍能播放本地 MKV、MP4 等文件。所有来源的 `.strm` 文件都受限制。
 
-**V3 对应插件 2.0.0，V2 对应 1.5.0。** 跨平台只保留「绿联与 Emby 共用名额」开关。启用后使用内置日志读取和快速释放。正常退出时下次请求核验，未确认退出时从绿联最后上报或直链占位起保留 1 小时。Emby 计时沿用原设置。
+**插件版本 2.0.0，只支持 MoviePilot V3。** 跨平台只保留「绿联与 Emby 共用名额」开关。启用后使用内置日志读取和快速释放。正常退出时下次请求核验，未确认退出时从绿联最后上报或直链占位起保留 1 小时。Emby 计时沿用原设置。
 
 **升级前** 备份配置并停止旧实例。切到 V3 后核对监听端口、MediaWarp 地址和 Emby Key，再启用代理。使用绿联共享时请确认已按[绿联接入说明](ugos.md)挂载整个日志目录。旧数据库和 19092 服务模式已移除。已使用 v1.4 内置日志的用户可直接升级。误占时确认无人播放，在设置勾选「手动解除占用」并保存一次。
 
 ## 安装
 
-1. 保留已配置好的 MediaWarp。在 MoviePilot V3 / V2 的插件市场添加下列第三方仓库地址，刷新后搜索 **STRM 单人播放** 并安装。
+1. 保留已配置好的 MediaWarp。在 MoviePilot V3 的插件市场添加下列第三方仓库地址，刷新后搜索 **STRM 单人播放** 并安装。
 
    ```text
    https://github.com/edhnt455/MoviePilot-Plugins
@@ -40,7 +40,7 @@
 
 ## 开发验证
 
-在仓库根目录按[本地验证](../../README.md#本地验证)运行两版测试。V3 使用 Python 3.14，联调时需在 PATH 中提供 ffprobe。
+在仓库根目录按[本地验证](../../README.md#本地验证)运行测试。使用 Python 3.14，联调时需在 PATH 中提供 ffprobe。
 
 ```sh
 uv run --no-project --python 3.14 --with 'aiohttp>=3.12,<4' python tests/test_strmguard/mediawarp_smoke.py /path/to/MediaWarp
