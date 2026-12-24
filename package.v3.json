@@ -21,5 +21,18 @@
       "v1.1.0": "新增可选绿联 STRM 进度采集与 115 直链入口互斥，默认关闭。修复设置项间距。",
       "v1.0.0": "支持 STRM 播放互斥、停止交接、暂停和断线超时。"
     }
+  },
+  "VarietyLink": {
+    "name": "综艺双版本助手",
+    "description": "核对综艺本地版与 115 STRM，按需合并 Emby 播放来源。",
+    "labels": "媒体服务器",
+    "version": "1.0.0",
+    "system_version": ">=3.3.9,<4",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png",
+    "author": "edhnt455",
+    "level": 1,
+    "history": {
+      "v1.0.0": "单库双源检查、按需查询 115、事件合并和管理员手动合并。不参与删除。"
+    }
   }
 }
