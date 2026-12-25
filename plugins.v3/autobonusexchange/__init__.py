@@ -43,7 +43,7 @@ class AutoBonusExchange(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/andyxu8023/MoviePilot-Plugins/main/icons/AutoBonusExchange.png"
     # 插件版本
-    plugin_version = "2.1.15"
+    plugin_version = "2.1.16"
     # 插件作者
     plugin_author = "左岸"
     # 作者主页
@@ -1221,8 +1221,7 @@ class AutoBonusExchange(_PluginBase):
         logger.info(f"魔力兑换任务完成，共处理 {len(results)} 个站点")
 
     def _fetch_bonus_info(self, req_utils: RequestUtils, site_name: str, site_url: str,
-                          bonus_url: str, adapter: "NexusPHPBonusAdapter",
-                          save_debug: bool = True) -> Tuple[Optional[dict], Any]:
+                          bonus_url: str, adapter: "NexusPHPBonusAdapter") -> Tuple[Optional[dict], Any]:
         """
         获取并解析魔力商店页面，供逐笔兑换之间刷新档位可用状态使用。
 
@@ -1231,7 +1230,6 @@ class AutoBonusExchange(_PluginBase):
         :param site_url: 站点地址
         :param bonus_url: 魔力商店地址
         :param adapter: 魔力商店适配器
-        :param save_debug: 是否保存页面到调试目录（仅首次获取时保存，保留兑换前的原始页面）
         :return: (商店解析结果, 响应对象)，取不到时第一项为 None
         """
         try:
@@ -1248,18 +1246,6 @@ class AutoBonusExchange(_PluginBase):
             return None, res
 
         html = res.text or ""
-
-        # 调试：保存 HTML 到文件
-        if save_debug:
-            try:
-                debug_dir = "/config/temp/bonus_debug"
-                os.makedirs(debug_dir, exist_ok=True)
-                debug_file = f"{debug_dir}/{site_name.replace(' ', '_')}_mybonus.html"
-                with open(debug_file, "w", encoding="utf-8") as f:
-                    f.write(html)
-                logger.info(f"{site_name} HTML 已保存到: {debug_file}")
-            except Exception as e:
-                logger.debug(f"保存调试文件失败: {e}")
 
         if '/api/bonus-shop/getItems' in html:
             bonus_info = self._parse_api_bonus_page(req_utils, site_url, html)
@@ -1793,7 +1779,7 @@ class AutoBonusExchange(_PluginBase):
             if is_api_mode:
                 logger.info(f"{site_name} 使用API模式获取兑换项目")
             bonus_info, shop_response = self._fetch_bonus_info(
-                req_utils, site_name, site_url, bonus_url, adapter, save_debug=True)
+                req_utils, site_name, site_url, bonus_url, adapter)
 
             if not bonus_info:
                 result["status"] = "failed"
@@ -1930,7 +1916,7 @@ class AutoBonusExchange(_PluginBase):
                     # 最大档策略每笔都重新检查站点限制；原混合模式在换下载后刷新。
                     if largest_tier or is_unlock_step:
                         refreshed, _ = self._fetch_bonus_info(req_utils, site_name, site_url,
-                                                              bonus_url, adapter, save_debug=False)
+                                                              bonus_url, adapter)
                         if not refreshed:
                             stop_reason = "兑换后重新获取魔力商店失败"
                             result["note"] = (f"成功 {len(result['exchanged'])} 笔后停止：{stop_reason}，"
@@ -1999,7 +1985,7 @@ class AutoBonusExchange(_PluginBase):
 
             # 收尾再抓一次商店页：魔力值和站点显示的分享率都从这页取，不额外请求用户中心
             new_bonus_info, _ = self._fetch_bonus_info(req_utils, site_name, site_url,
-                                                       bonus_url, adapter, save_debug=False)
+                                                       bonus_url, adapter)
             if new_bonus_info:
                 final_bonus = new_bonus_info.get("current_bonus")
                 if final_bonus is not None:
