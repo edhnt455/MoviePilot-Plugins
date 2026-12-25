@@ -43,7 +43,7 @@ class AutoBonusExchange(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/andyxu8023/MoviePilot-Plugins/main/icons/AutoBonusExchange.png"
     # 插件版本
-    plugin_version = "2.1.13"
+    plugin_version = "2.1.15"
     # 插件作者
     plugin_author = "左岸"
     # 作者主页
@@ -1383,7 +1383,7 @@ class AutoBonusExchange(_PluginBase):
     _NON_TRAFFIC_TIER_RE = re.compile(r"捐[赠贈]|[赠贈]送|慈善|Gift|Donate|Charity|Invite", re.IGNORECASE)
     _INSUFFICIENT_BONUS_RE = re.compile(r"需要更多|魔力(?:值)?不足|Need more|insufficient bonus", re.IGNORECASE)
     _HIGH_RATIO_RE = re.compile(
-        r"分享率\s*(?:過高|过高|太高|过大|過大|已達上限|已达上限|超過上限|超过上限)"
+        r"分享率\s*(?:過高|过高|太高|过大|過大|已很高|已達上限|已达上限|超過上限|超过上限)"
         r"|(?:share\s+)?ratio\s+(?:(?:is\s+)?(?:too high|above the limit)|exceeds? the limit)",
         re.IGNORECASE,
     )
@@ -1792,8 +1792,8 @@ class AutoBonusExchange(_PluginBase):
             # 如果是API模式，使用API获取兑换项目
             if is_api_mode:
                 logger.info(f"{site_name} 使用API模式获取兑换项目")
-            bonus_info, _ = self._fetch_bonus_info(req_utils, site_name, site_url,
-                                                   bonus_url, adapter, save_debug=True)
+            bonus_info, shop_response = self._fetch_bonus_info(
+                req_utils, site_name, site_url, bonus_url, adapter, save_debug=True)
 
             if not bonus_info:
                 result["status"] = "failed"
@@ -1802,7 +1802,16 @@ class AutoBonusExchange(_PluginBase):
                 self._record_circuit_break(site_name)
                 return site_name, result
 
-            result["bonus_before"] = bonus_info.get("current_bonus", 0)
+            current_bonus = bonus_info.get("current_bonus")
+            if current_bonus is None:
+                result["status"] = "failed"
+                if shop_response is not None and adapter.is_login_page(shop_response.text):
+                    result["error"] = f"商店返回登录页（{auth_mode} 认证），请检查站点 Cookie"
+                else:
+                    result["error"] = "无法从商店页面识别当前魔力值，未提交兑换"
+                logger.warning(f"{site_name} {result['error']}")
+                return site_name, result
+            result["bonus_before"] = current_bonus
             # 没有发生兑换时余额不变，跳过/失败的记录也要给出变化后的值
             result["bonus_after"] = result["bonus_before"]
 
@@ -1821,11 +1830,11 @@ class AutoBonusExchange(_PluginBase):
                             f"站点数据基线 {ratio_traffic['ratio']:.2f} 推演")
 
             # 检查魔力值是否足够
-            if bonus_info.get("current_bonus", 0) <= self._keep_balance:
+            if current_bonus <= self._keep_balance:
                 result["status"] = "skipped"
-                result["error"] = (f"当前魔力值 {bonus_info.get('current_bonus')} 未超过保留值 "
+                result["error"] = (f"当前魔力值 {current_bonus} 未超过保留值 "
                                    f"{self._keep_balance}，按设置不兑换")
-                logger.info(f"{site_name} 魔力值不足，跳过")
+                logger.info(f"{site_name} {result['error']}")
                 return site_name, result
 
             # 演练模式：只输出计划与预测分享率，不提交任何兑换
@@ -1873,6 +1882,8 @@ class AutoBonusExchange(_PluginBase):
                 bonus_of_item = running_bonus
                 kind = self._item_kind(item)
                 is_unlock_step = stepwise and kind == "download"
+                logger.info(f"{site_name} 开始兑换: {item.get('name')} "
+                            f"(消耗: {item.get('cost')}, 兑换前余额: {bonus_of_item})")
                 if is_api_mode:
                     exchange_result = self._exchange_api_item(
                         req_utils=req_utils,
@@ -1925,8 +1936,13 @@ class AutoBonusExchange(_PluginBase):
                             result["note"] = (f"成功 {len(result['exchanged'])} 笔后停止：{stop_reason}，"
                                               "档位状态未确认")
                             break
+                        refreshed_bonus = refreshed.get("current_bonus")
+                        if refreshed_bonus is None:
+                            stop_reason = "刷新后无法识别当前魔力值"
+                            result["note"] = f"成功 {len(result['exchanged'])} 笔后停止：{stop_reason}"
+                            break
                         live_info = refreshed
-                        running_bonus = refreshed.get("current_bonus", running_bonus)
+                        running_bonus = refreshed_bonus
                         # 重抓的页面顺带刷新站点显示的分享率，中途停止也留有最新值
                         refreshed_ratio = refreshed.get("user_ratio")
                         if refreshed_ratio:
@@ -1985,7 +2001,9 @@ class AutoBonusExchange(_PluginBase):
             new_bonus_info, _ = self._fetch_bonus_info(req_utils, site_name, site_url,
                                                        bonus_url, adapter, save_debug=False)
             if new_bonus_info:
-                result["bonus_after"] = new_bonus_info.get("current_bonus", 0)
+                final_bonus = new_bonus_info.get("current_bonus")
+                if final_bonus is not None:
+                    result["bonus_after"] = final_bonus
                 final_ratio = new_bonus_info.get("user_ratio")
                 if final_ratio:
                     result["ratio_after"] = round(float(final_ratio), 4)
@@ -2636,6 +2654,13 @@ class NexusPHPBonusAdapter:
     # 判定兑换真实落地所需的最小扣费比例（容忍站点同时产生的做种收益）
     _MIN_DEDUCT_RATIO = 0.5
 
+    @staticmethod
+    def is_login_page(html: str) -> bool:
+        return bool(
+            re.search(r"""<form\b[^>]*\baction\s*=\s*["']?[^\s"']*login\.php\b""", html, re.I)
+            and re.search(r"""<input\b[^>]*\btype\s*=\s*["']?password\b""", html, re.I)
+        )
+
     def parse_bonus_page(self, html: str) -> Optional[dict]:
         """
         解析魔力商店页面。
@@ -2647,35 +2672,11 @@ class NexusPHPBonusAdapter:
             return None
 
         result = {
-            "current_bonus": 0,
+            "current_bonus": self._parse_page_bonus(html),
             "available_items": [],
         }
 
         try:
-            # 解析当前魔力值
-            # 常见格式:
-            #   [使用&说明]：554689.9  (PT时间)
-            #   [使用</a>]: 7,105,672.0  (红豆饭等)
-            #   魔力值（当前7,005,772.0  (部分站点)
-            #   蝌蚪...使用</a>]: 329,468.8  (青蛙)
-            #   憨豆...<div class="text-base font-bold">17122.9</div>  (憨憨)
-            bonus_patterns = [
-                r'(?:使用|详情)[^]]*]：\s*([\d][\d,.]*\d)',  # ]：数字
-                r'(?:使用|详情)[^]]*]:\s*([\d][\d,.]*\d)',   # ]: 数字
-                r'当前([\d][\d,.]*\d)',                       # 当前数字
-                r'qingwa-bonus[^>]*>([\d][\d,.]*\d)<',       # 青蛙特殊div
-                r'icon-bean-orange[^<]*<[^>]*>([\d][\d,.]*\d)<',  # 憨憨特殊div
-            ]
-            for pattern in bonus_patterns:
-                bonus_match = re.search(pattern, html, re.IGNORECASE)
-                if bonus_match:
-                    bonus_str = bonus_match.group(1).replace(",", "")
-                    try:
-                        result["current_bonus"] = float(bonus_str)
-                    except ValueError:
-                        pass
-                    break
-
             # 解析可兑换项目
             # 格式1 (标准NexusPHP): <form action="?action=exchange" method="post">
             #        <input type="hidden" name="option" value="X" />
@@ -2806,8 +2807,6 @@ class NexusPHPBonusAdapter:
         :return: 兑换结果
         """
         try:
-            logger.info(f"开始兑换: {item_name} (消耗: {cost}, 兑换前余额: {bonus_before})")
-
             # POST 请求兑换 - 格式: ?action=exchange, option=X
             exchange_url = f"{bonus_url}?action=exchange"
             data = {
@@ -2879,16 +2878,18 @@ class NexusPHPBonusAdapter:
         """
         if not html:
             return None
-        bonus_patterns = [
-            r'(?:使用|详情)[^]]*]：\s*([\d][\d,.]*\d)',
-            r'(?:使用|详情)[^]]*]:\s*([\d][\d,.]*\d)',
-            r'当前([\d][\d,.]*\d)',
-            r'魔力值[^:：]*[：:]\s*([\d][\d,.]*\d)',
-            r'qingwa-bonus[^>]*>([\d][\d,.]*\d)<',
-            r'icon-bean-orange[^<]*<[^>]*>([\d][\d,.]*\d)<',
-        ]
-        for pattern in bonus_patterns:
-            bonus_match = re.search(pattern, html, re.IGNORECASE)
+        amount = r"(\d[\d,]*(?:\.\d+)?)"
+        spacing = r"(?:\s|<[^>]*>)*"
+        bonus_prefixes = (
+            r"(?:使用|详情)[^]]*][：:]",
+            r"当前" + spacing + r"[：:]?",
+            r"魔力值" + spacing + r"[：:]",
+            r"qingwa-bonus[^>]*>",
+            r"icon-bean-orange[^<]*<[^>]*>",
+        )
+        html = _html_unescape(html)
+        for prefix in bonus_prefixes:
+            bonus_match = re.search(prefix + spacing + amount, html, re.IGNORECASE)
             if not bonus_match:
                 continue
             try:
