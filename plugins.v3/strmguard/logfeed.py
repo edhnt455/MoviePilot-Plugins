@@ -58,7 +58,8 @@ class Reader:
 
 
 class Feed:
-    def __init__(self, root=None):
+    def __init__(self, root=None, on_progress=None):
+        self.on_progress = on_progress
         root = root or ROOT
         self.lock = threading.Lock()
         self.requests = {}
@@ -102,8 +103,23 @@ class Feed:
                     _, path = self.paths[key]
                     if path.lower().endswith(".strm"):
                         self.beats[path] = (stamp,)
+                        if self.on_progress:
+                            self.on_progress(stamp, path, body)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             return
+
+    def update_video(self):
+        # History has its own reader so polling cannot alter admission state.
+        self.readers[0].update()
+        now = time.time()
+        for mapping, age in (
+            (self.requests, 60),
+            (self.paths, 86400),
+            (self.beats, 86400),
+        ):
+            for key, row in list(mapping.items()):
+                if row[0] < now - age:
+                    del mapping[key]
 
     def transcode(self, line):
         if m := OPEN.search(line):

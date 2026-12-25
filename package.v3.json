@@ -1,14 +1,16 @@
 {
   "STRMGuard": {
     "name": "STRM 单人播放",
-    "description": "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。",
+    "description": "限制 STRM 同时播放，记录 Emby 和绿联云播放历史，本地视频不限。",
     "labels": "媒体服务器",
-    "version": "2.0.0",
+    "version": "2.2.0",
     "system_version": ">=3.0.0,<4",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png",
     "author": "edhnt455",
     "level": 1,
     "history": {
+      "v2.2.0": "新增 Emby 和绿联云 STRM 播放记录，支持绿联 UID 昵称。",
+      "v2.1.0": "联动 VarietyLink 1.1，按已核验剧集配对合并展示、区分版本并优先云端。",
       "v2.0.0": "适配 MoviePilot V3 SDK 和依赖管理，沿用原配置字段与播放互斥规则。",
       "v1.5.0": "绿联仅使用内置日志，确认退出释放，失联保留 1 小时。新增手动解锁。原数据库及外部服务用户需先只读挂载日志目录。",
       "v1.4.0": "纯日志模式支持插件内直接读取绿联日志、跟随轮转，修复退出上报跨秒导致延迟释放。未挂载目录时兼容 v1.3 服务。",
@@ -26,12 +28,13 @@
     "name": "综艺双版本助手",
     "description": "核对综艺本地版与 115 STRM，按需合并 Emby 播放来源。",
     "labels": "媒体服务器",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "system_version": ">=3.3.9,<4",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png",
     "author": "edhnt455",
     "level": 1,
     "history": {
+      "v1.1.0": "支持 Emby 媒体源 ID 前缀，为 STRMGuard 2.1 提供已核验的综艺双源配对。",
       "v1.0.0": "单库双源检查、按需查询 115、事件合并和管理员手动合并。不参与删除。"
     }
   }

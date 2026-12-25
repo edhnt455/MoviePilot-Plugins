@@ -9,13 +9,14 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.services import MediaServerHelper, StorageHelper
 
 from .page import Row, render
-from .pairing import Emby, Result, inspect_pair, inventory, validate
+from .pairing import Emby, Result, inspect_pair, inventory, presentation_index, validate
 
 # 旧配置在进程重启时不能重新触发写操作。
 SESSION = token_hex(4)
 DEFAULTS = {
     "enabled": False,
     "auto": False,
+    "presentation": True,
     "server": "",
     "library": "",
     "storage": "",
@@ -80,7 +81,7 @@ class VarietyLink(_PluginBase):
     plugin_name = "综艺双版本助手"
     plugin_desc = "核对综艺本地版与 115 STRM，按需合并 Emby 播放来源。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "edhnt455"
     author_url = "https://github.com/edhnt455"
     plugin_config_prefix = "varietylink_"
@@ -89,9 +90,11 @@ class VarietyLink(_PluginBase):
     _observer = None
     _status = "未启用"
     _rows = ()
+    _presentation = None
 
     def init_plugin(self, config=None):
         self.stop_service()
+        self._presentation = None
         self._rows = ()
         self._status = "未启用"
         cfg = {k: (config or {}).get(k, v) for k, v in DEFAULTS.items()}
@@ -213,6 +216,8 @@ class VarietyLink(_PluginBase):
                     key, result, len(sides[0]), len(sides[1]), remote, token_hex(16)
                 )
             self._rows = tuple(rows[k] for k in sorted(rows))
+            if self._cfg["presentation"] is True:
+                self._presentation = presentation_index(self._rows, index)
             for row in self._rows:
                 if (
                     "失败" in row.result.state
@@ -233,6 +238,7 @@ class VarietyLink(_PluginBase):
             ):
                 self._status += " · 未找到唯一的本地文件"
         except Exception:  # noqa: BLE001 - 不输出含连接信息的第三方异常
+            self._presentation = None
             errors = self._notified | {("scan",)}
             self._status = "检查失败，请核对目录和 Emby 连接。下方保留上次结果"
         finally:
@@ -258,6 +264,11 @@ class VarietyLink(_PluginBase):
 
     def get_state(self):
         return bool(self._worker and self._worker.is_alive())
+
+    def variety_presentation(self):
+        if self.get_state() and not self._stop.is_set():
+            return self._presentation
+        return None
 
     def get_api(self):
         from app.api.dependencies.auth import get_current_active_superuser
@@ -327,6 +338,7 @@ class VarietyLink(_PluginBase):
         labels = (
             "启用",
             "新事件自动合并",
+            "通过 STRMGuard 2.1+ 合并展示，优先 115 云端",
             "Emby 服务",
             "综艺库（选择对应服务）",
             "115 存储",
@@ -347,10 +359,21 @@ class VarietyLink(_PluginBase):
         return [{"component": "VForm", "content": children}], DEFAULTS.copy()
 
     def get_page(self):
-        return render(
+        page = render(
             self._rows,
             self._status,
             SESSION,
             f"plugin/{type(self).__name__}/manage",
             self.get_state(),
         )
+
+        if self.get_state() and self._cfg["presentation"] is True:
+            count = len(self._presentation[1]) // 2 if self._presentation else 0
+            page.insert(
+                1,
+                {
+                    "component": "div",
+                    "text": f"已核验 {count} 组双源。通过 STRMGuard 2.1+ 入口可合并展示，默认优先 115 云端。直连 Emby 保留原样。",
+                },
+            )
+        return page

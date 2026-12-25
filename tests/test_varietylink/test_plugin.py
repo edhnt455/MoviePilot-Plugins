@@ -337,3 +337,27 @@ class Tests(unittest.TestCase):
         self.sources["2"].append(pairing.Source("1", "File"))
         self.assertIn("双源已关联", self.inspect())
         self.api.merge.assert_not_called()
+
+    def test_presentation_snapshot(self):
+        for items in self.index.values():
+            items[0]["ServerId"] = "server"
+        self.sources["1"] = [pairing.Source("mediasource_1", "File")]
+        self.sources["2"] = [pairing.Source("mediasource_2", "Http")]
+        self.assertIn("可合并", self.inspect(False))
+        self.sources["2"].extend(self.sources["1"])
+        result = pairing.inspect_pair(
+            self.api,
+            [[p] for p in self.paths],
+            self.index,
+            self.shows,
+            False,
+            {},
+            lambda: False,
+        )
+        row = Obj(result=result)
+        server, pairs = pairing.presentation_index([row], self.index)
+        self.assertEqual(server, "server")
+        self.assertEqual(pairs, {"1": ("2", "1", 0, 1), "2": ("2", "1", 0, 1)})
+        self.assertIsNone(pairing.presentation_index([row, row], self.index))
+        self.index[self.paths[0]][0]["ServerId"] = "other"
+        self.assertIsNone(pairing.presentation_index([row], self.index))

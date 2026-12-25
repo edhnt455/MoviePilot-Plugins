@@ -18,7 +18,8 @@ from aiohttp import (
 from multidict import CIMultiDict
 from yarl import URL
 
-from . import logfeed
+from . import logfeed, variety
+from .history import Record, label, title
 from .shared import REDIRECT, UGOS, Shared, fingerprint, session_recent
 
 # aiohttp 3.12 used string keys for request-local state.
@@ -54,7 +55,7 @@ def clean(headers):
     return CIMultiDict((k, v) for k, v in headers.items() if k.lower() not in drop)
 
 
-def identity(req, query):
+def client_token(req, query):
     token = (
         req.headers.get("X-Emby-Token")
         or req.headers.get("X-MediaBrowser-Token")
@@ -68,6 +69,11 @@ def identity(req, query):
         )
         match = re.search(r'(?i)(?:\btoken\s*=\s*"?|^bearer\s+)([^",\s]+)', auth)
         token = match[1] if match else None
+    return token
+
+
+def identity(req, query):
+    token = client_token(req, query)
     return hashlib.sha256(token.encode()).digest() if token else None
 
 
@@ -79,6 +85,8 @@ class Lease:
     expires: float
     paused: bool = False
     source: str = ""
+    record: Record | None = None
+    media: str = ""
 
     def matches(self, owner, item, session, source):
         return (
@@ -103,6 +111,10 @@ class Guard:
         mp=None,
         released_at=0,
     ):
+        self.history = None
+        self.names = set()
+        self.titles = {}
+        self.presentation = variety.Presentation()
         self.base = upstream.rstrip("/")
         parsed = urlsplit(self.base)
         if (
@@ -152,11 +164,56 @@ class Guard:
             skip_auto_headers={"Accept-Encoding", "User-Agent", "Content-Type"},
         ) as session:
             self.http = session
+            done = asyncio.Event()
+            worker = asyncio.create_task(self.collect(done)) if self.history else None
             try:
                 yield
             finally:
+                if self.names:
+                    await asyncio.gather(*self.names, return_exceptions=True)
+                if worker:
+                    done.set()
+                    await asyncio.gather(worker, return_exceptions=True)
+                    await asyncio.to_thread(self.history.close)
                 if self.logs:
                     await asyncio.to_thread(self.logs.close)
+
+    async def collect(self, done):
+        while not done.is_set():
+            try:
+                await asyncio.to_thread(self.history.tick)
+            except (OSError, ValueError, TypeError, OverflowError):
+                self.history.error = "播放记录采集异常，将自动重试。"
+            try:
+                await asyncio.wait_for(done.wait(), 5)
+            except TimeoutError:
+                pass
+
+    async def resolve_user(self, record, token):
+        try:
+            async with self.http.get(
+                self.base + "/emby/Users/Me",
+                headers={
+                    "X-Emby-Token": token,
+                    "Accept-Encoding": "identity",
+                    "Accept": "application/json",
+                },
+                allow_redirects=False,
+                timeout=ClientTimeout(total=1.5),
+            ) as resp:
+                if resp.status == 200:
+                    name = label((await resp.json(content_type=None)).get("Name"))
+                    if name:
+                        self.history.update(record, record.last, user=name)
+        except (
+            ClientError,
+            TimeoutError,
+            OSError,
+            ValueError,
+            AttributeError,
+            TypeError,
+        ):
+            pass
 
     def active(self):
         lease = self.lease
@@ -218,11 +275,17 @@ class Guard:
         if owner == UGOS:
             self.direct_start = time.time()
         self.lease = Lease(
-            owner, item, session, time.monotonic() + duration, source=source
+            owner,
+            item,
+            session,
+            time.monotonic() + duration,
+            source=source,
+            record=old.record if old else None,
+            media=self.titles.get(source, "") or (old.media if old else ""),
         )
         return self.lease, old
 
-    def report(self, owner, event, data):
+    def report(self, owner, event, data, token=None):
         lease = self.active()
         if (
             not lease
@@ -233,6 +296,19 @@ class Guard:
         session = str(data.get("playsessionid") or "")
         if session and lease.session and lease.session != session:
             return
+        source = variety.source_id(data.get("mediasourceid") or "")
+        if self.history and (not source.isdecimal() or source == lease.source):
+            now = int(time.time())
+            if not lease.record and event != "stopped":
+                lease.record = Record(
+                    "Emby", "未知用户", lease.media or f"条目 {lease.item}", now, now
+                )
+                if token:
+                    task = asyncio.create_task(self.resolve_user(lease.record, token))
+                    self.names.add(task)
+                    task.add_done_callback(self.names.discard)
+            if lease.record:
+                self.history.update(lease.record, now, stopped=event == "stopped")
         if event == "stopped":
             self.denied.clear()
             self.lease = None
@@ -247,6 +323,8 @@ class Guard:
             time.monotonic() + (self.pause if paused else self.timeout),
             paused,
             lease.source,
+            lease.record,
+            lease.media,
         )
 
     async def lookup_media(self, source):
@@ -296,6 +374,10 @@ class Guard:
                 ) from None
             if not path.lower().endswith(".strm"):
                 return False, ""
+            if self.history:
+                if len(self.titles) >= 128:
+                    self.titles.clear()
+                self.titles[source] = title(path, item)
             for media in item.get("MediaSources") or []:
                 if (
                     str(media.get("Id", "")).lower().removeprefix("mediasource_")
@@ -568,6 +650,38 @@ class Guard:
         ticket = None
         playback_ticket = None
         playback = PLAYBACK.fullmatch(path)
+        settings = (
+            None
+            if mp
+            else await self.presentation.candidate(
+                req, path, self.http, self.base, playback
+            )
+        )
+        selected = query.get("mediasourceid", "")
+        if settings:
+            headers["Accept-Encoding"] = "identity"
+            for key in ("If-None-Match", "If-Modified-Since"):
+                headers.popall(key, None)
+            if (
+                playback
+                and req.can_read_body
+                and req.content_type == "application/json"
+                and 0 < (req.content_length or 0) <= 1024 * 1024
+            ):
+                body = await req.read()
+                try:
+                    payload = await req.json()
+                    if isinstance(payload, dict) and not selected:
+                        selected = next(
+                            (
+                                v
+                                for k, v in payload.items()
+                                if k.lower() == "mediasourceid"
+                            ),
+                            "",
+                        )
+                except (ValueError, TypeError, web.HTTPException):
+                    pass
         if mp:
             if direct:
                 held = await self.admit_direct(req)
@@ -581,7 +695,7 @@ class Guard:
         ):
             item = (playback or match)[1]
             req[ITEM] = item
-            source = query.get("mediasourceid", "").lower().removeprefix("mediasource_")
+            source = variety.source_id(selected)
             if not source.isdecimal():
                 source = item
             session = query.get("playsessionid", "")
@@ -655,13 +769,30 @@ class Guard:
                 if direct:
                     self.feed.pair = None
             if data and 200 <= upstream.status < 300:
-                self.report(owner, event[1], data)
-            reply = web.StreamResponse(
-                status=upstream.status, headers=clean(upstream.headers)
-            )
+                self.report(
+                    owner,
+                    "stopped" if req.method == "DELETE" else event[1],
+                    data,
+                    client_token(req, query),
+                )
+            response_headers = clean(upstream.headers)
+            prefix = b""
+            if settings:
+                prefix, modified = await variety.response_body(
+                    upstream,
+                    response_headers,
+                    settings,
+                    playback[1] if playback else "",
+                    selected,
+                )
+                if modified:
+                    self.presentation.modified += 1
+            reply = web.StreamResponse(status=upstream.status, headers=response_headers)
             if held or direct:
                 reply.headers["Cache-Control"] = "private, no-store"
             await reply.prepare(req)
+            if prefix:
+                await reply.write(prefix)
             async for chunk in upstream.content.iter_chunked(128 * 1024):
                 await reply.write(chunk)
             await reply.write_eof()

@@ -8,8 +8,10 @@ from pathlib import Path
 if __package__:
     from .host import MANIFEST as _manifest
 else:
-    from host import MANIFEST as _manifest
+    from host import MANIFEST as _manifest  # noqa: F401
 
+from strmguard import STRMGuard
+from strmguard.history import LIMIT, History, Record
 from strmguard.logfeed import Feed
 
 
@@ -57,6 +59,63 @@ class FeedTest(unittest.TestCase):
             },
             offset,
         )
+
+    def test_history_uid_and_retention(self):
+        history = History(self.root, True, self.root)
+        self.addCleanup(history.close)
+        history.since = self.now
+        self.path("/private/片名 S01E02.strm", "a")
+        self.path("/private/local.mp4", "b")
+        self.beat("b")
+        self.beat("a", -1)
+        history.tick()
+        self.assertFalse(history.rows)
+        for index, uid in enumerate([1000, 1000, 1006]):
+            self.video(
+                {
+                    "Role": {"uid": uid, "username": "hidden"},
+                    "recently_played": {
+                        "current_play_time": index,
+                        "recently_played_file_path": {"path_hash": "a"},
+                    },
+                },
+                index,
+            )
+        history.tick()
+        self.assertEqual(len(history.rows), 2)
+        self.assertEqual(history.rows[1].last, self.now + 1)
+        self.assertNotIn("private", history.path.read_text())
+        self.assertNotIn("hidden", history.path.read_text())
+        plugin = STRMGuard()
+        plugin.get_data_path = lambda: self.root
+        plugin.init_plugin({"aliases": "1000=小明"})
+        page = str(plugin.get_page())
+        for part in ("绿联云", "小明", "片名 S01E02", "UID 1006"):
+            self.assertIn(part, page)
+        plugin.init_plugin({"history": False})
+        self.assertNotIn("片名", str(plugin.get_page()))
+        for i in range(LIMIT + 1):
+            history.update(
+                Record("Emby", "viewer", str(i), self.now, self.now), self.now
+            )
+        history.update(Record("Emby", "viewer", "expired", 1, 1), 1)
+        history.flush()
+        self.assertLessEqual(len(history.rows), LIMIT)
+        self.assertNotIn("expired", history.path.read_text())
+
+    def test_history_failure_isolation(self):
+        history = History(self.root, True, self.root)
+        self.addCleanup(history.close)
+        self.v.unlink()
+        history.update(Record("Emby", "viewer", "movie", self.now, self.now), self.now)
+        history.tick()
+        self.assertTrue(history.log_error)
+        self.assertEqual(History(self.root).rows[0].media, "movie")
+        history.path.write_text("invalid")
+        plugin = STRMGuard()
+        plugin.get_data_path = lambda: self.root
+        plugin.init_plugin({})
+        self.assertIn("初始化失败", str(plugin.get_page()))
 
     def test_rotation_partial_restart(self):
         self.path("/private.strm", "x")

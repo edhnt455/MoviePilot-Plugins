@@ -1,8 +1,10 @@
 import asyncio
 import json
 import socket
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -13,6 +15,7 @@ else:
     from host import MANIFEST
 
 from strmguard import Guard, STRMGuard
+from strmguard.history import History
 
 
 class ProxyTest(unittest.IsolatedAsyncioTestCase):
@@ -20,6 +23,10 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.calls = []
 
         async def handle(req):
+            if req.path == "/emby/Users/Me":
+                if req.headers.get("X-Emby-Token") == "secret-token":
+                    return web.json_response({"Name": "小明"})
+                raise web.HTTPForbidden()
             if req.path == "/emby/Items":
                 if req.headers.get("X-Emby-Token") != "lookup":
                     raise web.HTTPForbidden()
@@ -31,6 +38,9 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
                         "Items": [
                             {
                                 "Id": item,
+                                "SeriesName": "剧名",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": 2,
                                 "Path": "film.mkv" if item == "3" else "film.STRM",
                             }
                         ]
@@ -83,6 +93,66 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
             json=dict(ItemId=item, **kwargs),
         )
         self.assertEqual(r.status, 204)
+
+    async def test_history_shutdown_flush(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = STRMGuard()
+            plugin.get_data_path = lambda: Path(tmp)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            config = {
+                "enabled": True,
+                "port": port,
+                "key": "lookup",
+                "upstream": str(self.up.make_url("/")),
+            }
+            plugin.init_plugin(config)
+            try:
+                self.assertTrue(plugin.get_state())
+                async with self.client.session.get(
+                    f"http://127.0.0.1:{port}/Videos/1/stream.mp4?api_key=secret-token",
+                    allow_redirects=False,
+                ) as resp:
+                    self.assertEqual(resp.status, 302)
+                async with self.client.session.post(
+                    f"http://127.0.0.1:{port}/Sessions/Playing",
+                    json={"ItemId": "1"},
+                    headers={"X-Emby-Token": "secret-token"},
+                ) as resp:
+                    self.assertEqual(resp.status, 204)
+            finally:
+                await asyncio.to_thread(plugin.stop_service)
+            rows = History(Path(tmp)).rows
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].user, "小明")
+
+    async def test_playback_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            history = self.guard.history = History(Path(tmp))
+            who = "secret-token"
+            await self.play(who, 3)
+            await self.event(who, "Progress", 3)
+            await self.play(who)
+            await self.event("wrong", "Progress")
+            await self.event(who, "Progress", MediaSourceId="3")
+            self.assertFalse(history.rows)
+            await self.event(who, "Progress")
+            await self.play(who)
+            await self.event(who, "Progress")
+            await self.event(who)
+            await asyncio.gather(*self.guard.names)
+            self.assertEqual(len(history.rows), 1)
+            row = history.rows[0]
+            self.assertEqual(
+                (row.media, row.user, row.stopped), ("剧名 S01E02", "小明", True)
+            )
+            await self.play("unknown")
+            await self.event("unknown", "Progress")
+            await asyncio.gather(*self.guard.names)
+            history.flush()
+            self.assertEqual(History(Path(tmp)).rows[0].user, "未知用户")
+            self.assertNotIn(who, history.path.read_text())
 
     async def test_atomic(self):
         rs = await asyncio.gather(self.play("a"), self.play("b", 2))

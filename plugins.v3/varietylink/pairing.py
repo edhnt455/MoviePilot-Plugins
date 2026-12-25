@@ -152,7 +152,7 @@ def matches(source, side, paths, ids):
         return False
     if source.path and source.path.startswith("/"):
         return source.path == str(paths[side])
-    if ids[side] and source.id == ids[side]:
+    if ids[side] and source.id.removeprefix("mediasource_") == ids[side]:
         return True
     # 隐藏的 STRM 只能用精确路径或完整指针内容确认，不请求或记录签名地址。
     if side and source.path.startswith(("https://", "http://")):
@@ -199,7 +199,16 @@ def inspect_pair(api, files, index, shows, requested, blocked, stopped):
         try:
             sources = api.sources(local or cloud)
             if linked(sources, paths, ids):
-                return Result("双源已关联", episode, title)
+                by_protocol = {
+                    s.protocol: s.id.removeprefix("mediasource_") for s in sources
+                }
+                return Result(
+                    "双源已关联",
+                    episode,
+                    title,
+                    cloud or by_protocol["Http"],
+                    local or by_protocol["File"],
+                )
             state = (
                 "待 Emby 入库"
                 if len(sources) == 1
@@ -266,3 +275,27 @@ def inspect_pair(api, files, index, shows, requested, blocked, stopped):
         if requested in (True, cloud):
             blocked[pair] = "操作失败，请手动检查"
         return result("操作失败，请手动检查")
+
+
+def presentation_index(rows, index):
+    """只向同进程入口共享已关联的数字 ID 和季集，不共享文件名、网址或凭据。"""
+    servers = {entry.get("ServerId") for entries in index.values() for entry in entries}
+    if len(servers) != 1 or not (server := servers.pop()):
+        return None
+    visible = {str(entry["Id"]) for entries in index.values() for entry in entries}
+    pairs = {}
+    for row in rows:
+        r = row.result
+        if r.state != "双源已关联" or not r.episode:
+            continue
+        if (
+            not all(i.isascii() and i.isdigit() for i in (r.cloud, r.local))
+            or r.cloud == r.local
+        ):
+            continue
+        if not visible.intersection((r.cloud, r.local)):
+            continue
+        if r.cloud in pairs or r.local in pairs:
+            return None
+        pairs[r.local] = pairs[r.cloud] = (r.cloud, r.local, *r.episode[1:])
+    return (server, pairs) if pairs else None

@@ -8,6 +8,7 @@ from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
 from .guard import Guard
+from .history import History, label
 from .shared import UGOS
 
 DEFAULTS = {
@@ -19,6 +20,8 @@ DEFAULTS = {
     "timeout": "120",
     "pause": "300",
     "shared": False,
+    "history": True,
+    "aliases": "",
     "unlock_once": False,
     "released_at": 0,
     "mp_port": "23000",
@@ -28,9 +31,9 @@ DEFAULTS = {
 
 class STRMGuard(_PluginBase):
     plugin_name = "STRM 单人播放"
-    plugin_desc = "在 MediaWarp 前限制 STRM 同时播放，本地视频不占用名额。"
+    plugin_desc = "限制 STRM 同时播放，记录 Emby 和绿联云播放历史，本地视频不限。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "2.0.0"
+    plugin_version = "2.2.0"
     plugin_author = "edhnt455"
     author_url = "https://github.com/edhnt455"
     plugin_config_prefix = "strmguard_"
@@ -38,6 +41,8 @@ class STRMGuard(_PluginBase):
     _thread = None
     _guard = None
     _error = ""
+    _history = None
+    _history_error = ""
 
     def init_plugin(self, config=None):
         self.stop_service()
@@ -48,6 +53,20 @@ class STRMGuard(_PluginBase):
         released_at = (
             stamp if type(stamp) in (float, int) and 0 <= stamp <= time.time() else 0
         )
+        self._history = None
+        self._history_error = ""
+        self._aliases = {}
+        for line in str(cfg["aliases"]).splitlines():
+            uid, _, name = line.partition("=")
+            if uid.strip().isdecimal() and label(name):
+                self._aliases[uid.strip()] = label(name)
+        if cfg["history"]:
+            try:
+                self._history = History(
+                    self.get_data_path(), cfg["shared"] and cfg["enabled"]
+                )
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                self._history_error = "播放记录初始化失败，请检查数据目录或 playback.json。播放限制仍可使用。"
         if not cfg["enabled"]:
             return
         try:
@@ -80,6 +99,7 @@ class STRMGuard(_PluginBase):
             )
             logger.error(self._error)
             return
+        guard.history = self._history
         if cfg["unlock_once"] is True:
             cfg["unlock_once"] = False
             released_at = time.time()
@@ -173,7 +193,7 @@ class STRMGuard(_PluginBase):
                 "text": "Emby 走本插件入口。本地视频不限。保存会清除当前会话，请在空闲时操作。",
             },
         ]
-        for key, label, hint in fields + [
+        for key, caption, hint in fields + [
             (
                 "mp_port",
                 "MoviePilot 原 Web 端口",
@@ -210,13 +230,41 @@ class STRMGuard(_PluginBase):
                     "props": {
                         "model": key,
                         "class": "mt-5 mb-3",
-                        "label": label,
+                        "label": caption,
                         "hint": hint,
                         "persistent-hint": True,
                         "type": "password" if key == "key" else "text",
                     },
                 }
             )
+        children.extend(
+            [
+                {
+                    "component": "VSwitch",
+                    "props": {
+                        "model": "history",
+                        "label": "记录 STRM 播放历史",
+                        "color": "primary",
+                    },
+                },
+                {
+                    "component": "VAlert",
+                    "props": {"type": "info", "variant": "tonal"},
+                    "text": "详情页显示账号、片名和上报时间，最多保存 90 天、200 条。关闭后停止采集并隐藏已有记录。绿联需开启共用名额。",
+                },
+                {
+                    "component": "VTextarea",
+                    "props": {
+                        "model": "aliases",
+                        "label": "绿联 UID 昵称（可选）",
+                        "hint": "每行一个，例如 1000=小明。留空显示 UID。",
+                        "persistent-hint": True,
+                        "rows": 2,
+                        "class": "my-4",
+                    },
+                },
+            ]
+        )
         children.append(
             {
                 "component": "VCheckbox",
@@ -256,6 +304,10 @@ class STRMGuard(_PluginBase):
             if guard.lookup_errors:
                 status += f" · 媒体路径查询异常放行 {guard.lookup_errors} 次"
             status += f" · 本次运行已拦截 {guard.blocked} 次请求"
+            if guard.presentation.modified:
+                status += (
+                    f" · 综艺双版本展示已处理 {guard.presentation.modified} 次响应"
+                )
             if guard.cooldown_hits:
                 status += f" · 冷却命中 {guard.cooldown_hits} 次"
             if guard.blocked:
@@ -263,7 +315,7 @@ class STRMGuard(_PluginBase):
                     f"{name} {n} 次" for name, n in guard.reasons.items() if n
                 )
                 status += f"（{detail}） · 最近拦截原因：{guard.last_reason}"
-        return [
+        page = [
             {
                 "component": "VAlert",
                 "props": {
@@ -279,3 +331,14 @@ class STRMGuard(_PluginBase):
                 "text": status,
             }
         ]
+        if self._history_error:
+            page.append(
+                {
+                    "component": "VAlert",
+                    "props": {"type": "warning"},
+                    "text": self._history_error,
+                }
+            )
+        elif self._history:
+            page.extend(self._history.page(self._aliases))
+        return page
