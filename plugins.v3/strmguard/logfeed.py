@@ -108,18 +108,33 @@ class Feed:
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             return
 
+    def update_transcode(self):
+        self.readers[1].update()
+
     def update_video(self):
-        # History has its own reader so polling cannot alter admission state.
         self.readers[0].update()
-        now = time.time()
-        for mapping, age in (
-            (self.requests, 60),
-            (self.paths, 86400),
-            (self.beats, 86400),
-        ):
-            for key, row in list(mapping.items()):
-                if row[0] < now - age:
-                    del mapping[key]
+        self.prune(time.time())
+
+    def confirmed_interval(self, path, first, last):
+        # Progress has only second precision. Reject overlapping tasks, including
+        # incomplete closes, instead of attributing another session's exit.
+        candidates = [
+            row
+            for row in self.task_rows()
+            if row[1] == path
+            and int(row[0]) <= last
+            and (not row[2] or int(row[2]) >= first)
+        ]
+        if len(candidates) == 1:
+            start, _, end, done = candidates[0]
+            if done and int(start) <= first and last <= int(end) and end <= time.time():
+                return int(start), int(end)
+        return None
+
+    def task_rows(self):
+        return list(self.completed.values()) + [
+            row for row in self.tasks.values() if not row[3]
+        ]
 
     def transcode(self, line):
         if m := OPEN.search(line):
@@ -154,10 +169,7 @@ class Feed:
         with self.lock:
             return self._snapshot(admitted)
 
-    def _snapshot(self, admitted):
-        for reader in self.readers:
-            reader.update()
-        now = time.time()
+    def prune(self, now):
         for mapping, age in [
             (self.requests, 60),
             (self.paths, 86400),
@@ -169,12 +181,16 @@ class Feed:
             for key, row in list(mapping.items()):
                 if not now - age <= row[0] <= now + 3:
                     del mapping[key]
+
+    def _snapshot(self, admitted):
+        for reader in self.readers:
+            reader.update()
+        now = time.time()
+        self.prune(now)
         busy = opened = closed = 0
         # An open alone may be a probe or a rejected direct request. Only a
         # successful local admission or an actual progress report can hold a slot.
-        tasks = list(self.completed.values()) + [
-            row for row in self.tasks.values() if not row[3]
-        ]
+        tasks = self.task_rows()
         for path, (stamp,) in self.beats.items():
             matches = [row for row in tasks if row[1] == path and int(row[0]) <= stamp]
             if matches:

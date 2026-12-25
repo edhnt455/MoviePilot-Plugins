@@ -103,6 +103,94 @@ class FeedTest(unittest.TestCase):
         self.assertLessEqual(len(history.rows), LIMIT)
         self.assertNotIn("expired", history.path.read_text())
 
+    def playback_history(self):
+        history = History(self.root, True, self.root)
+        self.addCleanup(history.close)
+        history.since = self.now - 1000
+        self.path("/sample.strm", "x")
+        return history
+
+    def task_log(self, start, end, task="a"):
+        code = task * 32
+        return (
+            f"warpGetInfoV2 call warpGetInfo start for </sample.strm>, timestamp:{self.now + start}789, taskID:{code}, srcType:2\n"
+            f"warpCloseV2 timestamp:{self.now + end}013, taskId:{code}, srcType:2\n"
+            f"TranscodeDestroy end taskId:{code}, cost:1(ms)\n"
+        )
+
+    def test_history_waits_for_destroy_after_pause(self):
+        history = self.playback_history()
+        self.beat("x", -900)
+        lines = self.task_log(-910, 0).splitlines(True)
+        self.t.write_text("".join(lines[:2]))
+        history.tick()
+        self.assertIn("上报超时", str(history.page({})))
+        self.assertFalse(history.rows[0].stopped)
+        with self.t.open("a") as f:
+            f.write(lines[2])
+        history.tick()
+        self.assertIn("停止", str(history.page({})))
+        row = History(self.root).rows[0]
+        self.assertTrue(row.stopped)
+        self.assertEqual(row.last, self.now)
+        self.assertEqual(row.start, self.now - 900)
+
+    def test_history_replay_in_same_scan(self):
+        history = self.playback_history()
+        self.beat("x", -12)
+        self.beat("x", -2)
+        self.t.write_text(self.task_log(-15, -10) + self.task_log(-5, 0, "b"))
+        history.tick()
+        self.assertEqual(
+            [(r.stopped, r.last) for r in history.rows],
+            [(True, self.now), (True, self.now - 10)],
+        )
+
+    def test_history_ambiguous_exit(self):
+        history = self.playback_history()
+        self.beat("x", -2)
+        self.t.write_text(self.task_log(-10, -1) + self.task_log(-5, 0, "b"))
+        history.tick()
+        self.assertFalse(history.rows[0].stopped)
+
+    def test_history_conflicting_accounts_after_restart(self):
+        history = self.playback_history()
+        for uid in (1000, 1006):
+            self.video(
+                {
+                    "Role": {"uid": uid},
+                    "recently_played": {
+                        "current_play_time": 42,
+                        "recently_played_file_path": {"path_hash": "x"},
+                    },
+                },
+                -5,
+            )
+        history.tick()
+        history.close()
+        self.t.write_text(self.task_log(-10, 0))
+        recovered = History(self.root, True, self.root)
+        self.addCleanup(recovered.close)
+        recovered.tick()
+        self.assertEqual(len(recovered.rows), 2)
+        self.assertFalse(any(row.stopped for row in recovered.rows))
+
+    def test_history_recover_existing_exit(self):
+        history = self.playback_history()
+        self.beat("x", -11)
+        self.t.unlink()
+        history.tick()
+        self.assertTrue(history.transcode_error)
+        self.assertEqual(len(history.rows), 1)
+        history.close()
+        self.t.write_text(self.task_log(-15, 0))
+        recovered = History(self.root, True, self.root)
+        self.addCleanup(recovered.close)
+        recovered.tick()
+        self.assertEqual(len(recovered.rows), 1)
+        self.assertTrue(recovered.rows[0].stopped)
+        self.assertEqual(recovered.rows[0].last, self.now)
+
     def test_history_failure_isolation(self):
         history = History(self.root, True, self.root)
         self.addCleanup(history.close)

@@ -1,6 +1,6 @@
 # 绿联影视中心与 Emby 共用名额
 
-插件 2.2.1 面向 MoviePilot V3，适用单实例、Host 网络、MediaWarp 和 P115StrmHelper 直链。每次申请名额时并行核验绿联和 Emby，开启播放记录后，每 5 秒独立增量读取一次 video_serv.slog，不影响名额核验。无需绿联数据库账号、独立采集服务或额外的状态端口。
+插件 2.2.2 面向 MoviePilot V3，适用单实例、Host 网络、MediaWarp 和 P115StrmHelper 直链。每次申请名额时并行核验绿联和 Emby，开启播放记录后，每 5 秒独立增量读取一次 video_serv.slog 和 transcode_serv.slog，不影响名额核验。无需绿联数据库账号、独立采集服务或额外的状态端口。
 
 ## 升级与接入
 

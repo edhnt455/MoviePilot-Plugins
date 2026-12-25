@@ -53,6 +53,9 @@ class History:
         self.log_error = False
         self.since = int(time.time())
         self.pending = {}
+        self.restore = {}
+        self.restore_paths = {}
+        self.transcode_error = False
         self.feed = Feed(root, self.green) if shared else None
         if self.path.exists():
             self.rows = [
@@ -69,6 +72,11 @@ class History:
                 ):
                     raise ValueError("Invalid playback history")
             self.prune()
+            for row in self.rows:
+                if row.platform == "绿联云" and not row.stopped:
+                    self.restore.setdefault((row.user, row.media, row.last), []).append(
+                        row
+                    )
 
     def prune(self):
         cutoff = time.time() - RETENTION
@@ -87,17 +95,48 @@ class History:
             self.dirty = True
 
     def green(self, stamp, path, body):
-        if not self.since <= stamp <= time.time() + 3:
+        if not self.since - 86400 <= stamp <= time.time() + 3:
             return
         role = body.get("Role") or {}
         uid = str(role.get("uid", "")) if isinstance(role, dict) else ""
         user = f"UID {uid}" if uid.isdecimal() and len(uid) <= 20 else "未知用户"
         key = user, path
+        if stamp <= self.since and self.restore:
+            identity = (user, title(path), stamp)
+            if identity in self.restore:
+                self.restore_paths.setdefault(identity, set()).add(path)
+                return
+        if stamp < self.since:
+            return
         row = self.pending.get(key)
-        if not row or stamp - row.last > 120:
+        if row and stamp > row.last:
+            self.finish(key, row, before=stamp)
+        if not row or row.stopped or stamp - row.last > 120:
             row = Record("绿联云", user, title(path), stamp, stamp)
             self.pending[key] = row
         self.update(row, stamp)
+
+    def finish(self, key, row, before=None):
+        if self.transcode_error or row.stopped:
+            return
+        interval = self.feed.confirmed_interval(key[1], row.start, row.last)
+        if not interval:
+            return
+        start, end = interval
+        if before is not None and end >= before:
+            return
+        if any(
+            peer is not row
+            and other[1] == key[1]
+            and peer.start <= end
+            and peer.last >= start
+            for other, peer in self.pending.items()
+        ):
+            return
+        with self.lock:
+            row.last = end
+            row.stopped = True
+            self.dirty = True
 
     def flush(self):
         with self.lock:
@@ -118,12 +157,36 @@ class History:
     def tick(self):
         if self.feed:
             try:
+                self.feed.update_transcode()
+                self.transcode_error = False
+            except (OSError, ValueError):
+                self.transcode_error = True
+            try:
                 self.feed.update_video()
+                # Register all restored accounts before matching any exits.
+                restored = []
+                for identity, paths in self.restore_paths.items():
+                    prior = self.restore[identity]
+                    if len(paths) == len(prior) == 1:
+                        row = prior[0]
+                        key = row.user, next(iter(paths))
+                        restored.append((key, row))
+                for key, row in sorted(restored, key=lambda pair: -pair[1].last):
+                    self.pending.setdefault(key, row)
+                for key, row in restored:
+                    if self.pending[key] is not row:
+                        self.finish(key, row)
+                self.restore.clear()
+                self.restore_paths.clear()
+                for key, row in self.pending.items():
+                    self.finish(key, row)
                 self.log_error = False
             except (OSError, ValueError):
                 self.log_error = True
             self.pending = {
-                k: v for k, v in self.pending.items() if time.time() - v.last <= 120
+                k: v
+                for k, v in self.pending.items()
+                if not v.stopped and time.time() - v.last <= 86400
             }
         self.flush()
 
@@ -144,6 +207,9 @@ class History:
         ]
         for warning in (
             self.error,
+            "绿联转码日志读取失败，暂时无法确认停止时间。"
+            if self.transcode_error
+            else "",
             "绿联播放日志读取失败，请检查目录挂载和权限。" if self.log_error else "",
         ):
             if warning:
@@ -171,6 +237,12 @@ class History:
             start = datetime.fromtimestamp(r["start"])
             last = datetime.fromtimestamp(r["last"])
             end = "停止" if r["stopped"] else "末次上报"
+            if (
+                r["platform"] == "绿联云"
+                and not r["stopped"]
+                and time.time() - r["last"] > 120
+            ):
+                end = "上报超时 · 最后进度"
             clock = last.strftime(
                 "%H:%M:%S" if last.date() == start.date() else "%m-%d %H:%M:%S"
             )
