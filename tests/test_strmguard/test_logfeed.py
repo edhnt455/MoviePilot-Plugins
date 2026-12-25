@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 if __package__:
     from .host import MANIFEST as _manifest
@@ -190,6 +191,62 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(len(recovered.rows), 1)
         self.assertTrue(recovered.rows[0].stopped)
         self.assertEqual(recovered.rows[0].last, self.now)
+
+    @patch("strmguard.history.logger")
+    def test_recent_three_and_playback_log(self, log):
+        history = History(self.root, aliases={"1000": "kk"})
+        for index in (1, 4, 3, 2):
+            row = Record(
+                "绿联云" if index == 4 else "Emby",
+                "UID 1000" if index == 4 else "小明",
+                f"影片{index}",
+                self.now - 10,
+                self.now - index,
+            )
+            history.update(row, row.last)
+        history.tick()
+        self.assertEqual(log.info.call_count, 4)
+        self.assertIn("绿联云 · kk", log.info.call_args_list[0].args[0])
+        self.assertIn("STRM 播放记录", log.info.call_args.args[0])
+        cards = [entry for entry in history.page({}) if entry["component"] == "VCard"]
+        self.assertEqual(
+            [card["content"][0]["text"] for card in cards], ["影片1", "影片2", "影片3"]
+        )
+        history.update(row, self.now)
+        history.flush()
+        self.assertEqual(log.info.call_count, 4)
+        history.update(row, self.now, stopped=True)
+        history.flush()
+        self.assertEqual(log.info.call_count, 5)
+        self.assertIn("停止", log.info.call_args.args[0])
+        History(self.root).tick()
+        self.assertEqual(log.info.call_count, 5)
+
+    @patch("strmguard.history.logger")
+    def test_log_existing_once(self, log):
+        path = self.root / "playback.json"
+        path.write_text(
+            json.dumps(
+                [
+                    {
+                        "platform": "Emby",
+                        "user": "未知用户",
+                        "media": "旧片",
+                        "start": self.now,
+                        "last": self.now,
+                    }
+                ]
+            )
+        )
+        History(self.root).tick()
+        history = History(self.root)
+        history.tick()
+        log.info.assert_called_once()
+        self.assertIn("旧片", log.info.call_args.args[0])
+        history.update(history.rows[0], self.now, user="小明")
+        history.flush()
+        self.assertIn("小明", log.info.call_args.args[0])
+        self.assertEqual(log.info.call_count, 2)
 
     def test_history_failure_isolation(self):
         history = History(self.root, True, self.root)

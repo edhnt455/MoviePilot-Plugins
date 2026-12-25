@@ -7,6 +7,8 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 
+from app.sdk.logging import logger
+
 from .logfeed import Feed
 
 LIMIT = 200
@@ -33,7 +35,7 @@ def title(path, item=None):
     )
 
 
-@dataclass
+@dataclass(eq=False)
 class Record:
     platform: str
     user: str
@@ -44,7 +46,10 @@ class Record:
 
 
 class History:
-    def __init__(self, directory, shared=False, root=None):
+    def __init__(self, directory, shared=False, root=None, *, aliases=None):
+        self.aliases = aliases or {}
+        self.marker = directory / "playback-log-v1"
+        self.log_warning = ""
         self.path = directory / "playback.json"
         self.lock = threading.Lock()
         self.rows = []
@@ -77,6 +82,12 @@ class History:
                     self.restore.setdefault((row.user, row.media, row.last), []).append(
                         row
                     )
+
+        self.importing = not self.marker.exists()
+        self.logged = {} if self.importing else self.log_states()
+
+    def log_states(self):
+        return {row: (row.user, row.stopped) for row in self.rows}
 
     def prune(self):
         cutoff = time.time() - RETENTION
@@ -141,10 +152,28 @@ class History:
     def flush(self):
         with self.lock:
             self.prune()
-            if not self.dirty:
+            if not self.dirty and not self.importing:
                 return
-            data = [asdict(row) for row in self.rows]
+            states = self.log_states()
+            changes = [
+                asdict(row) for row in self.rows if self.logged.get(row) != states[row]
+            ]
+            data = [asdict(row) for row in self.rows] if self.dirty else None
             self.dirty = False
+        try:
+            for row in sorted(changes, key=lambda r: r["last"]):
+                detail = self.detail(row, self.aliases)
+                logger.info(f"STRM 播放记录 · {label(row['media'])} · {detail}")
+            self.logged = states
+            if self.importing:
+                self.marker.touch()
+                self.importing = False
+            self.log_warning = ""
+        except (OSError, ValueError, RuntimeError):
+            self.dirty = True
+            self.log_warning = "播放日志写入失败，请检查日志和数据目录。"
+        if data is None:
+            return
         try:
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -195,18 +224,40 @@ class History:
             self.feed.close()
         self.flush()
 
+    @staticmethod
+    def detail(r, aliases):
+        user = label(r["user"]) or "未知用户"
+        if r["platform"] == "绿联云":
+            user = aliases.get(user.removeprefix("UID "), user)
+        start = datetime.fromtimestamp(r["start"])
+        last = datetime.fromtimestamp(r["last"])
+        end = "停止" if r["stopped"] else "末次上报"
+        if (
+            r["platform"] == "绿联云"
+            and not r["stopped"]
+            and time.time() - r["last"] > 120
+        ):
+            end = "上报超时 · 最后进度"
+        clock = last.strftime(
+            "%H:%M:%S" if last.date() == start.date() else "%m-%d %H:%M:%S"
+        )
+        return f"{r['platform']} · {user} · {start:%Y-%m-%d %H:%M:%S} · {end} {clock}"
+
     def page(self, aliases):
         with self.lock:
-            rows = [asdict(r) for r in self.rows if r.last >= time.time() - RETENTION]
+            cutoff = time.time() - RETENTION
+            recent = sorted(self.rows, key=lambda r: r.last, reverse=True)[:3]
+            rows = [asdict(r) for r in recent if r.last >= cutoff]
         page = [
             {
                 "component": "h3",
                 "props": {"class": "mt-5 mb-2"},
-                "text": "STRM 播放记录",
+                "text": "最近播放",
             }
         ]
         for warning in (
             self.error,
+            self.log_warning,
             "绿联转码日志读取失败，暂时无法确认停止时间。"
             if self.transcode_error
             else "",
@@ -227,25 +278,10 @@ class History:
         page.append(
             {
                 "component": "p",
-                "text": "按最近上报排序，显示首次上报时间。末次上报不代表实际停播。",
+                "text": "仅显示最近 3 条，更多记录请在插件日志中搜索「STRM 播放记录」。",
             }
         )
-        for r in sorted(rows, key=lambda r: r["last"], reverse=True):
-            user = r["user"]
-            if r["platform"] == "绿联云":
-                user = aliases.get(user.removeprefix("UID "), user)
-            start = datetime.fromtimestamp(r["start"])
-            last = datetime.fromtimestamp(r["last"])
-            end = "停止" if r["stopped"] else "末次上报"
-            if (
-                r["platform"] == "绿联云"
-                and not r["stopped"]
-                and time.time() - r["last"] > 120
-            ):
-                end = "上报超时 · 最后进度"
-            clock = last.strftime(
-                "%H:%M:%S" if last.date() == start.date() else "%m-%d %H:%M:%S"
-            )
+        for r in rows:
             page.append(
                 {
                     "component": "VCard",
@@ -254,7 +290,7 @@ class History:
                         {"component": "strong", "text": r["media"]},
                         {
                             "component": "div",
-                            "text": f"{r['platform']} · {user} · {start:%Y-%m-%d %H:%M:%S} · {end} {clock}",
+                            "text": self.detail(r, aliases),
                         },
                     ],
                 }

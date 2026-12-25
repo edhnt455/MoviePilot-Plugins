@@ -33,7 +33,7 @@ class STRMGuard(_PluginBase):
     plugin_name = "STRM 单人播放"
     plugin_desc = "限制 STRM 同时播放，记录 Emby 和绿联云播放历史，本地视频不限。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "2.2.2"
+    plugin_version = "2.2.3"
     plugin_author = "edhnt455"
     author_url = "https://github.com/edhnt455"
     plugin_config_prefix = "strmguard_"
@@ -63,7 +63,9 @@ class STRMGuard(_PluginBase):
         if cfg["history"]:
             try:
                 self._history = History(
-                    self.get_data_path(), cfg["shared"] and cfg["enabled"]
+                    self.get_data_path(),
+                    cfg["shared"] and cfg["enabled"],
+                    aliases=self._aliases,
                 )
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
                 self._history_error = "播放记录初始化失败，请检查数据目录或 playback.json。播放限制仍可使用。"
@@ -250,7 +252,7 @@ class STRMGuard(_PluginBase):
                 {
                     "component": "VAlert",
                     "props": {"type": "info", "variant": "tonal"},
-                    "text": "详情页显示账号、片名和上报时间，最多保存 90 天、200 条。关闭后停止采集并隐藏已有记录。绿联需开启共用名额。",
+                    "text": "详情页显示最近 3 条。账号、片名和时间会写入插件日志，关闭后不再写入，已有日志保留。绿联需开启共用名额。",
                 },
                 {
                     "component": "VTextarea",

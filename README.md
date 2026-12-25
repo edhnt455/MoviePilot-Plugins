@@ -20,7 +20,7 @@ https://github.com/edhnt455/MoviePilot-Plugins
 2. 在 [package.v3.json](package.v3.json) 中用插件类名作为键登记插件，保持名称和版本与代码一致。
 3. 在 `docs/<插件 ID 小写>/` 编写安装说明，在 `tests/test_<插件 ID 小写>/` 添加测试和 `__init__.py`，更新上方目录。
 
-插件只面向 MoviePilot V3。当前 STRMGuard 为 2.2.2。升级前先备份配置并停止旧实例，避免两个代理争用端口。
+插件只面向 MoviePilot V3。当前 STRMGuard 为 2.2.3。升级前先备份配置并停止旧实例，避免两个代理争用端口。
 
 ## 本地验证
 
