@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from aiohttp import (
@@ -77,6 +77,21 @@ def identity(req, query):
     return hashlib.sha256(token.encode()).digest() if token else None
 
 
+def device_id(req, data):
+    device = (
+        data.get("deviceid")
+        or data.get("x-emby-device-id")
+        or req.headers.get("X-Emby-Device-Id")
+    )
+    if isinstance(device, str) and device:
+        return device
+    auth = req.headers.get("X-Emby-Authorization") or req.headers.get(
+        "Authorization", ""
+    )
+    match = re.search(r'(?i)(?:^|[,\s])DeviceId\s*=\s*"?([^",\s]+)', auth)
+    return match[1] if match else ""
+
+
 @dataclass
 class Lease:
     owner: bytes
@@ -87,6 +102,9 @@ class Lease:
     source: str = ""
     record: Record | None = None
     media: str = ""
+    device: str = ""
+    lookups: int = 0
+    retry_at: float = 0
 
     def matches(self, owner, item, session, source):
         return (
@@ -113,6 +131,7 @@ class Guard:
     ):
         self.history = None
         self.names = set()
+        self.name_status = ""
         self.titles = {}
         self.presentation = variety.Presentation()
         self.base = upstream.rstrip("/")
@@ -189,7 +208,47 @@ class Guard:
             except TimeoutError:
                 pass
 
-    async def resolve_user(self, record, token):
+    def session_user(self, rows, item, session, device):
+        # A title or even an item ID alone cannot identify a viewer.
+        matches = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            playing = row.get("NowPlayingItem") or {}
+            state = row.get("PlayState") or {}
+            if not isinstance(playing, dict) or not isinstance(state, dict):
+                continue
+            if str(playing.get("Id", "")) != item:
+                continue
+            current = state.get("PlaySessionId") or row.get("PlaySessionId")
+            if session and current and session != current:
+                continue
+            if device and row.get("DeviceId") and device != row["DeviceId"]:
+                continue
+            if not (
+                (session and session == current)
+                or (device and device == row.get("DeviceId"))
+            ):
+                continue
+            try:
+                if session_recent(row, self.timeout, self.pause):
+                    matches.append(label(row.get("UserName")))
+            except (TypeError, ValueError, OverflowError):
+                continue
+        return matches[0] if len(matches) == 1 else ""
+
+    async def resolve_user(self, record, token, item, session, device):
+        detail = "缺少设备或播放 ID"
+        if session or device:
+            try:
+                name = self.session_user(await self.sessions(), item, session, device)
+                if name:
+                    self.history.update(record, record.last, user=name)
+                    self.name_status = "会话匹配成功"
+                    return
+                detail = "无唯一匹配会话"
+            except (ClientError, TimeoutError, OSError, ValueError, TypeError):
+                detail = "会话查询失败"
         try:
             async with self.http.get(
                 self.base + "/emby/Users/Me",
@@ -205,6 +264,11 @@ class Guard:
                     name = label((await resp.json(content_type=None)).get("Name"))
                     if name:
                         self.history.update(record, record.last, user=name)
+                        self.name_status = "用户查询成功"
+                        return
+                self.name_status = (
+                    f"{detail}，Users/Me 未返回用户名（HTTP {resp.status}）"
+                )
         except (
             ClientError,
             TimeoutError,
@@ -213,7 +277,7 @@ class Guard:
             AttributeError,
             TypeError,
         ):
-            pass
+            self.name_status = f"{detail}，Users/Me 查询异常"
 
     def active(self):
         lease = self.lease
@@ -260,7 +324,7 @@ class Guard:
             headers={"Cache-Control": "no-store", "Retry-After": "3"},
         )
 
-    def reserve(self, owner, item, session, source=""):
+    def reserve(self, owner, item, session, source="", device=""):
         # No await between checking and replacing a lease on this event loop.
         old = self.active()
         if not owner:
@@ -281,11 +345,14 @@ class Guard:
             time.monotonic() + duration,
             source=source,
             record=old.record if old else None,
+            device=device or (old.device if old else ""),
+            lookups=old.lookups if old else 0,
+            retry_at=old.retry_at if old else 0,
             media=self.titles.get(source, "") or (old.media if old else ""),
         )
         return self.lease, old
 
-    def report(self, owner, event, data, token=None):
+    def report(self, owner, event, data, token=None, device=""):
         lease = self.active()
         if (
             not lease
@@ -303,11 +370,28 @@ class Guard:
                 lease.record = Record(
                     "Emby", "未知用户", lease.media or f"条目 {lease.item}", now, now
                 )
-                if token:
-                    task = asyncio.create_task(self.resolve_user(lease.record, token))
+            if lease.record:
+                lease.device = device or lease.device
+                if (
+                    token
+                    and lease.record.user == "未知用户"
+                    and lease.lookups < 3
+                    and time.monotonic() >= lease.retry_at
+                    and event != "stopped"
+                ):
+                    lease.lookups += 1
+                    lease.retry_at = time.monotonic() + 3
+                    task = asyncio.create_task(
+                        self.resolve_user(
+                            lease.record,
+                            token,
+                            lease.item,
+                            session or lease.session,
+                            lease.device,
+                        )
+                    )
                     self.names.add(task)
                     task.add_done_callback(self.names.discard)
-            if lease.record:
                 self.history.update(lease.record, now, stopped=event == "stopped")
         if event == "stopped":
             self.denied.clear()
@@ -316,15 +400,11 @@ class Guard:
         paused = str(data.get("ispaused", "false")).lower() == "true"
         if paused and lease.paused:
             return
-        self.lease = Lease(
-            owner,
-            lease.item,
-            session or lease.session,
-            time.monotonic() + (self.pause if paused else self.timeout),
-            paused,
-            lease.source,
-            lease.record,
-            lease.media,
+        self.lease = replace(
+            lease,
+            session=session or lease.session,
+            expires=time.monotonic() + (self.pause if paused else self.timeout),
+            paused=paused,
         )
 
     async def lookup_media(self, source):
@@ -386,7 +466,7 @@ class Guard:
                     return True, media.get("Path") or ""
             return True, ""
 
-    async def emby_busy(self, req, owner):
+    async def sessions(self):
         async with self.http.get(
             self.base + "/emby/Sessions",
             headers={
@@ -402,6 +482,10 @@ class Guard:
             rows = await resp.json(content_type=None)
         if not isinstance(rows, list):
             raise TypeError("Invalid session list")
+        return rows
+
+    async def emby_busy(self, req, owner):
+        rows = await self.sessions()
         args = {k.lower(): v for k, v in req.query.items()}
         play_id = args.get("playsessionid")
         device = (
@@ -728,7 +812,7 @@ class Guard:
                 old = self.active()
                 if self.feed and (not old or self.can_recheck(old)):
                     await self.check_platforms(req, owner)
-                held = self.reserve(owner, item, session, source)
+                held = self.reserve(owner, item, session, source, device_id(req, query))
                 if self.feed:
                     key = fingerprint(target, req.headers.get("User-Agent", ""))
                     if key:
@@ -774,6 +858,7 @@ class Guard:
                     "stopped" if req.method == "DELETE" else event[1],
                     data,
                     client_token(req, query),
+                    device_id(req, data),
                 )
             response_headers = clean(upstream.headers)
             prefix = b""

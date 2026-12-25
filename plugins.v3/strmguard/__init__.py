@@ -33,7 +33,7 @@ class STRMGuard(_PluginBase):
     plugin_name = "STRM 单人播放"
     plugin_desc = "限制 STRM 同时播放，记录 Emby 和绿联云播放历史，本地视频不限。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "2.2.0"
+    plugin_version = "2.2.1"
     plugin_author = "edhnt455"
     author_url = "https://github.com/edhnt455"
     plugin_config_prefix = "strmguard_"
@@ -301,6 +301,8 @@ class STRMGuard(_PluginBase):
                 status += " · 最近手动解锁 " + time.strftime(
                     "%m-%d %H:%M:%S", time.localtime(guard.released_at)
                 )
+            if guard.name_status:
+                status += f" · 最近 Emby 账号识别：{guard.name_status}"
             if guard.lookup_errors:
                 status += f" · 媒体路径查询异常放行 {guard.lookup_errors} 次"
             status += f" · 本次运行已拦截 {guard.blocked} 次请求"

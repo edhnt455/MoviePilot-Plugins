@@ -21,8 +21,13 @@ from strmguard.history import History
 class ProxyTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.calls = []
+        self.sessions = []
 
         async def handle(req):
+            if req.path == "/emby/Sessions":
+                if req.headers.get("X-Emby-Token") != "lookup":
+                    raise web.HTTPForbidden()
+                return web.json_response(self.sessions)
             if req.path == "/emby/Users/Me":
                 if req.headers.get("X-Emby-Token") == "secret-token":
                     return web.json_response({"Name": "小明"})
@@ -153,6 +158,74 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
             history.flush()
             self.assertEqual(History(Path(tmp)).rows[0].user, "未知用户")
             self.assertNotIn(who, history.path.read_text())
+
+    async def test_session_user_from_stream_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            history = self.guard.history = History(Path(tmp))
+            self.sessions = [
+                {"NowPlayingItem": {"Id": "1"}, "DeviceId": "other", "UserName": "甲"},
+                {
+                    "NowPlayingItem": {"Id": "1"},
+                    "DeviceId": "device-2",
+                    "UserName": "乙",
+                },
+            ]
+            await self.client.get(
+                "/emby/Videos/1/stream.mp4?DeviceId=device-2&api_key=user-token",
+                allow_redirects=False,
+            )
+            await self.event("user-token", "Progress")
+            await self.event("user-token")
+            await asyncio.gather(*self.guard.names)
+            self.assertEqual(history.rows[0].user, "乙")
+            self.assertTrue(history.rows[0].stopped)
+            history.flush()
+            self.assertNotIn("device-2", history.path.read_text())
+
+    async def test_session_retry_and_ambiguity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            history = self.guard.history = History(Path(tmp))
+            await self.play("user-token")
+
+            async def progress():
+                await self.client.post(
+                    "/Sessions/Playing/Progress",
+                    headers={
+                        "X-Emby-Authorization": 'MediaBrowser DeviceId="pad", Token="user-token"'
+                    },
+                    json={"ItemId": 1, "PlaySessionId": "play"},
+                )
+                await asyncio.gather(*self.guard.names)
+                self.guard.lease.retry_at = 0
+
+            row = {"NowPlayingItem": {"Id": 1}, "DeviceId": "pad", "UserName": "甲"}
+            self.sessions = [row, dict(row, UserName="乙")]
+            await progress()
+            self.assertEqual(history.rows[0].user, "未知用户")
+            self.assertIn("403", self.guard.name_status)
+            self.sessions = [dict(row, PlayState={"PlaySessionId": "conflict"})]
+            await progress()
+            self.assertEqual(history.rows[0].user, "未知用户")
+            self.sessions = [row]
+            await progress()
+            self.assertEqual(history.rows[0].user, "甲")
+            self.assertEqual(len(history.rows), 1)
+
+    async def test_play_session_without_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            history = self.guard.history = History(Path(tmp))
+            await self.play("user-token")
+            self.sessions = [
+                {"NowPlayingItem": {"Id": 1}, "UserName": "甲"},
+                {
+                    "NowPlayingItem": {"Id": 1},
+                    "UserName": "乙",
+                    "PlayState": {"PlaySessionId": "play"},
+                },
+            ]
+            await self.event("user-token", "Progress", PlaySessionId="play")
+            await asyncio.gather(*self.guard.names)
+            self.assertEqual(history.rows[0].user, "乙")
 
     async def test_atomic(self):
         rs = await asyncio.gather(self.play("a"), self.play("b", 2))
